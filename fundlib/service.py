@@ -292,14 +292,14 @@ def _with_disclosure(payload: dict, quarter: str) -> dict:
 
 def market_payload(quarter: str, refresh: bool = False) -> dict:
     ts = store.market_quarter_ts(quarter) or 0
-    cache_key = f"payload:market:v4:{quarter}:{int(ts)}"
+    cache_key = f"payload:market:v5:{quarter}:{int(ts)}"
     if not refresh:
         cached = _bounded_get(_market_cache, quarter)
         if cached and time.time() - cached[0] < 300 and cached[1] == ts:
             return _with_disclosure(cached[2], quarter)
         stored = store.cache_get(cache_key, 6 * 3600)
         if not stored and store.OFFLINE:
-            stored = store.cache_get_prefix(f"payload:market:v4:{quarter}:")
+            stored = store.cache_get_prefix(f"payload:market:v5:{quarter}:") or store.cache_get_prefix(f"payload:market:v4:{quarter}:")
         if stored:
             _bounded_put(_market_cache, quarter, (time.time(), ts, stored), 16)
             return _with_disclosure(stored, quarter)
@@ -322,11 +322,7 @@ def market_payload(quarter: str, refresh: bool = False) -> dict:
     prev_map = {r["code"]: r for r in prev_rows}
 
     universe = ds.fund_universe()
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_companies = pool.submit(ds.company_aum)
-        f_holder = pool.submit(ds.market_holder_structure)
-        companies = f_companies.result()
-        holder_market = f_holder.result()
+    companies = ds.company_aum()
 
     trend_quarters = sorted([q for q in store.market_quarters() if q <= quarter])[-6:]
     if quarter not in trend_quarters:
@@ -501,7 +497,6 @@ def market_payload(quarter: str, refresh: bool = False) -> dict:
             "prev_quarter_label": ds.quarter_label(rank_prev_q),
         },
         "companies": companies[:12],
-        "holder_market": holder_market,
         "prev_quarter": prev_q if prev_rows else None,
         "updated_at": _fmt_ts(time.time()),
     }
@@ -641,9 +636,9 @@ def _holder_analysis(holders: dict, flows: list[dict], market: dict | None) -> d
     inst_change = changes.get("institution")
     if inst_change is not None:
         if inst_change >= 5:
-            signals.append({"level": "info", "title": "机构占比抬升", "text": f"最新披露期机构持有比例较上期上升 {inst_change:.2f} 个百分点。"})
+            signals.append({"level": "info", "title": "机构占比抬升", "text": f"最新披露期机构持有比例较上期上升 {inst_change:.2f}%。"})
         elif inst_change <= -5:
-            signals.append({"level": "warn", "title": "机构占比下降", "text": f"最新披露期机构持有比例较上期下降 {abs(inst_change):.2f} 个百分点，关注机构赎回或份额结构调整。"})
+            signals.append({"level": "warn", "title": "机构占比下降", "text": f"最新披露期机构持有比例较上期下降 {abs(inst_change):.2f}%，关注机构赎回或份额结构调整。"})
 
     if flow and inst_change is not None:
         net = flow.get("net")
@@ -657,7 +652,7 @@ def _holder_analysis(holders: dict, flows: list[dict], market: dict | None) -> d
 
     if market_institution is not None:
         direction = "高于" if (latest.get("institution") or 0) >= market_institution else "低于"
-        signals.append({"level": "info", "title": "与全市场对比", "text": f"全市场机构持有比例 {market_institution:.2f}%，本基金{direction}全市场 {abs(market_gap or 0):.2f} 个百分点。"})
+        signals.append({"level": "info", "title": "与全市场对比", "text": f"全市场机构持有比例 {market_institution:.2f}%，本基金{direction}全市场 {abs(market_gap or 0):.2f}%。"})
 
     return {
         "dates": dates,
@@ -841,7 +836,7 @@ def fund_payload(code: str, refresh: bool = False) -> dict:
             insights.append({
                 "level": level,
                 "title": "现任经理任期超额",
-                "text": f"现任经理任期内基金收益 {current['return']:.2f}%，同期沪深300 {current['benchmark_return']:.2f}%，{direction} {abs(current['excess']):.2f} 个百分点。",
+                "text": f"现任经理任期内基金收益 {current['return']:.2f}%，同期沪深300 {current['benchmark_return']:.2f}%，{direction} {abs(current['excess']):.2f}%。",
             })
 
     official_latest = official[0] if official else None
@@ -1732,7 +1727,7 @@ def manager_payload(name: str, company: str | None = None, refresh: bool = False
     if len(returns) >= 2:
         spread = max(returns) - min(returns)
         if spread >= 30:
-            insights.append({"level": "info", "title": "在管产品业绩分化", "text": f"同经理在管产品近一年收益最大相差 {spread:.1f} 个百分点，需关注产品策略与仓位差异。"})
+            insights.append({"level": "info", "title": "在管产品业绩分化", "text": f"同经理在管产品近一年收益最大相差 {spread:.1f}%，需关注产品策略与仓位差异。"})
     if pairs and pairs[0]["score"] >= 20:
         insights.append({"level": "warn", "title": "在管产品重仓重叠", "text": f"{pairs[0]['a_name']} 与 {pairs[0]['b_name']} 的前十大重叠约 {pairs[0]['score']:.1f}%，产品间差异可能有限。"})
     if industry and industry[0]["share"] >= 40:

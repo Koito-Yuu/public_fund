@@ -107,12 +107,7 @@ def main() -> None:
             log(f"      行情批次失败: {exc}")
     log(f"      {len(codes_list)} 只股票")
 
-    log("[4.5/5] 全市场持有人结构 / 市场快照 ...")
-    try:
-        holder = ds.market_holder_structure()
-        log(f"      持有人结构 {len(holder.get('dates', []))} 期")
-    except Exception as exc:
-        log(f"      持有人结构失败: {exc}")
+    log("[4.5/5] 市场快照 ...")
     for quarter in ds.recent_quarters(3):
         if not store.market_available(quarter):
             continue

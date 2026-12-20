@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { C, barChart, donutChart, grad, lineChart, makeChart, palette, scatterChart, tooltipStyle, axisX, axisY } from "../charts.js";
 import { addRecent, getLastQuarter, setLastQuarter } from "../store.js";
-import { $, $$, debounce, deltaChip, escapeHtml, fmtInt, fmtPct, fmtPctHtml, fmtYi, fmtYiHtml, pageLoading, toast } from "../utils.js";
+import { $, $$, debounce, deltaChip, escapeHtml, fmtInt, fmtPct, fmtYi, fmtYiHtml, pageLoading, toast } from "../utils.js";
 
 function colorMap(industries) {
   const map = new Map();
@@ -156,24 +156,6 @@ export async function render(el, params, state) {
         <div class="card-body"><div id="trendChart" class="chart chart-lg"></div></div>
       </div>
 
-      <div class="card span-12">
-        <div class="card-head">
-          <div>
-            <h3 class="card-title">全市场持有人结构</h3>
-            <p class="card-sub">${data.holder_market?.latest?.date || "—"} · 半年披露 · 全市场公募基金合计</p>
-          </div>
-          <span class="badge badge-gold">内部持有 ${data.holder_market?.latest?.internal ?? "—"}%</span>
-        </div>
-        <div class="card-body">
-          ${data.holder_market?.dates?.length ? `
-          <div class="holder-market-layout">
-            <div class="holder-market-kpis" id="holderMarketKpis"></div>
-            <div id="marketHolderChart" class="chart" style="height:280px"></div>
-          </div>
-          <div id="marketHolderTrend" class="callout teal mt-12" style="display:none"></div>
-          ` : '<div class="empty">暂无全市场持有人结构数据</div>'}
-        </div>
-      </div>
     </div>
 
     <div class="note mt-16">数据更新 ${data.fetched_at || data.updated_at}</div>
@@ -248,7 +230,7 @@ export async function render(el, params, state) {
         <span class="legend-dot" style="background:${colors.get(item.name) || C.accent}"></span>
         <span class="legend-name">${escapeHtml(item.name)}</span>
         <span class="legend-val">${item.share.toFixed(1)}%</span>
-        <span class="legend-delta ${item.delta > 0 ? "up" : item.delta < 0 ? "down" : "dim"}">${item.delta === null ? "" : `${item.delta > 0 ? "+" : ""}${item.delta.toFixed(1)} 个百分点`}</span>
+        <span class="legend-delta ${item.delta > 0 ? "up" : item.delta < 0 ? "down" : "dim"}">${item.delta === null ? "" : `${item.delta > 0 ? "+" : ""}${item.delta.toFixed(1)}%`}</span>
       </div>`)
       .join("");
   };
@@ -334,85 +316,11 @@ export async function render(el, params, state) {
     });
   };
 
-  const drawHolderMarket = () => {
-    const hm = data.holder_market;
-    if (!hm?.dates?.length) return;
-    const latest = hm.latest || {};
-    const prev = hm.prev || {};
-    const deltaSpan = (now, before) => {
-      if (now === null || now === undefined || before === null || before === undefined) return '<span class="dim">—</span>';
-      const delta = now - before;
-      return `<span class="${delta > 0 ? "up" : delta < 0 ? "down" : "dim"}">${delta > 0 ? "+" : ""}${delta.toFixed(2)} 个百分点</span>`;
-    };
-    $("#holderMarketKpis").innerHTML = `
-      <div class="stat">
-        <div class="stat-label">机构持有</div>
-        <div class="stat-value">${fmtPctHtml(latest.institution, 2, false)}</div>
-        <div class="stat-aux">${deltaSpan(latest.institution, prev.institution)}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">个人持有</div>
-        <div class="stat-value">${fmtPctHtml(latest.individual, 2, false)}</div>
-        <div class="stat-aux">${deltaSpan(latest.individual, prev.individual)}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">内部持有</div>
-        <div class="stat-value" style="color:var(--gold)">${fmtPctHtml(latest.internal, 2, false)}</div>
-        <div class="stat-aux">${deltaSpan(latest.internal, prev.internal)}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">基金家数</div>
-        <div class="stat-value">${fmtInt(latest.fund_count)}</div>
-        <div class="stat-aux">总份额 ${(latest.total_shares / 10000).toFixed(1)}<span class="unit"> 万亿份</span></div>
-      </div>
-    `;
-    const start = Math.max(0, hm.dates.length - 12);
-    const dates = hm.dates.slice(start).map((d) => d.slice(2, 7));
-    const internal = hm.internal.slice(start);
-    const maxInternal = Math.max(...internal.filter((v) => v !== null), 1);
-    const years = ((new Date(hm.dates[hm.dates.length - 1]) - new Date(hm.dates[start])) / (365.25 * 24 * 3600 * 1000)).toFixed(0);
-    const instDelta = (hm.institution[hm.dates.length - 1] ?? 0) - (hm.institution[start] ?? 0);
-    const internalDelta = (hm.internal[hm.dates.length - 1] ?? 0) - (hm.internal[start] ?? 0);
-    const trendNode = $("#marketHolderTrend");
-    if (trendNode) {
-      trendNode.style.display = "block";
-      trendNode.innerHTML = `近 ${years} 年：机构持有比例 ${hm.institution[start] ?? "—"}% → ${hm.institution[hm.dates.length - 1] ?? "—"}%（${instDelta >= 0 ? "+" : ""}${instDelta.toFixed(2)} 个百分点），内部持有 ${hm.internal[start] ?? "—"}% → ${hm.internal[hm.dates.length - 1] ?? "—"}%（${internalDelta >= 0 ? "+" : ""}${internalDelta.toFixed(2)} 个百分点）。`;
-    }
-    makeChart($("#marketHolderChart"), {
-      animationDuration: 500,
-      grid: { left: 10, right: 48, top: 34, bottom: 10, containLabel: true },
-      legend: { top: 0, left: 0, icon: "roundRect", itemWidth: 8, itemHeight: 8, textStyle: { color: C.muted, fontSize: 11 } },
-      tooltip: {
-        ...tooltipStyle,
-        trigger: "axis",
-        formatter: (params) => {
-          const index = params[0].dataIndex;
-          const date = hm.dates[start + index];
-          return `<div style="color:${C.muted};font-size:11px;margin-bottom:3px">${date}</div>
-            机构 <b>${hm.institution[start + index] ?? "—"}%</b><br/>
-            个人 <b>${hm.individual[start + index] ?? "—"}%</b><br/>
-            内部持有 <b style="color:${C.gold}">${hm.internal[start + index] ?? "—"}%</b>`;
-        },
-      },
-      xAxis: axisX({ data: dates }),
-      yAxis: [
-        axisY({ min: 0, max: 100, axisLabel: { color: C.dim, fontSize: 11, formatter: "{value}%" } }),
-        axisY({ min: 0, max: Math.max(2, Math.ceil(maxInternal * 1.6 * 10) / 10), axisLabel: { color: C.dim, fontSize: 11, formatter: "{value}%" }, splitLine: { show: false } }),
-      ],
-      series: [
-        { name: "机构", type: "line", data: hm.institution.slice(start), smooth: true, showSymbol: false, lineStyle: { color: C.accent, width: 2 }, itemStyle: { color: C.accent } },
-        { name: "个人", type: "line", data: hm.individual.slice(start), smooth: true, showSymbol: false, lineStyle: { color: C.blue, width: 1.4, type: "dashed" }, itemStyle: { color: C.blue } },
-        { name: "内部持有", type: "line", yAxisIndex: 1, data: internal, smooth: true, showSymbol: false, lineStyle: { color: C.gold, width: 1.8 }, itemStyle: { color: C.gold } },
-      ],
-    });
-  };
-
   drawLeaderboard("fund_count");
   drawIndustry();
   drawBubble();
   drawCompanies();
   drawTrend();
-  drawHolderMarket();
 
   $$("#lbMetric .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {

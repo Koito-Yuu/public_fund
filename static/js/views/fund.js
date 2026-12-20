@@ -359,7 +359,7 @@ function holdingsTable(data) {
   const deltaText = (value) => {
     if (value === null || value === undefined) return "—";
     const num = Number(value);
-    return `${num > 0 ? "+" : ""}${num.toFixed(2)} 个百分点`;
+    return `${num > 0 ? "+" : ""}${num.toFixed(2)}%`;
   };
   return `<div class="data-table-wrap">
     <table class="data-table">
@@ -405,7 +405,7 @@ function changeTable(change) {
             <td><span class="${ACTION_CLASS[item.action] || "action-hold"}">${item.action}</span></td>
             <td class="num">${item.weight_now !== null && item.weight_now !== undefined ? `${Number(item.weight_now).toFixed(2)}%` : "—"}</td>
             <td class="num">${item.weight_prev !== null && item.weight_prev !== undefined ? `${Number(item.weight_prev).toFixed(2)}%` : "—"}</td>
-            <td class="num ${tone(item.weight_delta)}">${item.weight_delta === null ? "—" : `${item.weight_delta > 0 ? "+" : ""}${Number(item.weight_delta).toFixed(2)} 个百分点`}</td>
+            <td class="num ${tone(item.weight_delta)}">${item.weight_delta === null ? "—" : `${item.weight_delta > 0 ? "+" : ""}${Number(item.weight_delta).toFixed(2)}%`}</td>
             <td class="num ${tone(item.shares_delta_pct)}">${item.shares_delta_pct === null ? "—" : fmtPct(item.shares_delta_pct)}</td>
             <td class="num">${item.value_wan ? fmtYi(item.value_wan / 1e4, 2) : "—"}</td>
           </tr>`).join("")}
@@ -439,7 +439,7 @@ function metricsTable(metrics, achievement) {
 
 function deltaChipText(value) {
   if (value === null || value === undefined) return '<span class="dim">—</span>';
-  return `<span class="delta-chip ${tone(value)}">${value > 0 ? "+" : ""}${Number(value).toFixed(2)} 个百分点</span>`;
+  return `<span class="delta-chip ${tone(value)}">${value > 0 ? "+" : ""}${Number(value).toFixed(2)}%</span>`;
 }
 
 function holderCardHtml(data) {
@@ -456,7 +456,7 @@ function holderCardHtml(data) {
   const gap = market.gap;
   const gapText = gap === null || gap === undefined
     ? "—"
-    : `${gap >= 0 ? "高于" : "低于"}全市场 ${Math.abs(gap).toFixed(2)} 个百分点`;
+    : `${gap >= 0 ? "高于" : "低于"}全市场 ${Math.abs(gap).toFixed(2)}%`;
   return `<div class="card span-12" id="fund-holders">
     <div class="card-head">
       <div>
@@ -524,7 +524,7 @@ function managerTenuresHtml(tenures) {
     ${tenures.slice(0, 4).map((item) => `<div class="tenure-row">
       <div class="tenure-main"><strong>${escapeHtml(item.manager)}${item.current ? ' <span class="badge badge-teal">现任</span>' : ""}</strong><span>${item.start.slice(2)}–${item.end ? item.end.slice(2) : "至今"} · ${tenureLength(item.months)}</span></div>
       <div class="tenure-nums"><strong class="${tone(item.return)}">${fmtPct(item.return)}</strong><span class="${tone(item.annualized)}">年化 ${item.annualized === null ? "—" : fmtPct(item.annualized)}</span></div>
-      <div class="tenure-excess"><strong class="${tone(item.excess)}">${item.excess === null ? "—" : `${item.excess > 0 ? "+" : ""}${Number(item.excess).toFixed(2)} 个百分点`}</strong><span>${item.benchmark_return === null ? "基准未覆盖" : `沪深300 ${fmtPct(item.benchmark_return)}`}</span></div>
+      <div class="tenure-excess"><strong class="${tone(item.excess)}">${item.excess === null ? "—" : `${item.excess > 0 ? "+" : ""}${Number(item.excess).toFixed(2)}%`}</strong><span>${item.benchmark_return === null ? "基准未覆盖" : `沪深300 ${fmtPct(item.benchmark_return)}`}</span></div>
     </div>`).join("")}
     <div class="note">超额 = 任期基金收益 - 同期沪深300；年化为几何年化，按任职起始日切分。胜率仅统计基准数据可覆盖的任期。</div>
   </div>`;
@@ -812,7 +812,7 @@ export async function render(el, params) {
             <div class="manager-facts">
               <div class="manager-fact"><span>现任任期</span><strong>${currentTenure ? tenureLength(currentTenure.months) : "—"}</strong></div>
               <div class="manager-fact"><span>任期超额胜率</span><strong>${tenureHitRate === null ? "—" : `${tenureHitRate}%`}</strong></div>
-              <div class="manager-fact"><span>最佳任期超额</span><strong class="${tone(bestTenure?.excess)}">${bestTenure ? `${bestTenure.excess > 0 ? "+" : ""}${Number(bestTenure.excess).toFixed(1)} 个百分点` : "—"}</strong></div>
+              <div class="manager-fact"><span>最佳任期超额</span><strong class="${tone(bestTenure?.excess)}">${bestTenure ? `${bestTenure.excess > 0 ? "+" : ""}${Number(bestTenure.excess).toFixed(1)}%` : "—"}</strong></div>
             </div>
           </div>
           <div class="manager-split">
@@ -864,7 +864,7 @@ export async function render(el, params) {
               <span class="legend-dot" style="background:${palette[index % palette.length]}"></span>
               <span class="legend-name">${escapeHtml(item.name)}</span>
               <span class="legend-val">${item.share.toFixed(1)}%</span>
-              <span class="legend-delta ${item.delta > 0 ? "up" : item.delta < 0 ? "down" : "dim"}">${item.delta === null ? "" : `${item.delta > 0 ? "+" : ""}${item.delta.toFixed(1)} 个百分点`}</span>
+              <span class="legend-delta ${item.delta > 0 ? "up" : item.delta < 0 ? "down" : "dim"}">${item.delta === null ? "" : `${item.delta > 0 ? "+" : ""}${item.delta.toFixed(1)}%`}</span>
             </div>`).join("") || '<div class="dim small">暂无数据</div>'}
           </div>
         </div>

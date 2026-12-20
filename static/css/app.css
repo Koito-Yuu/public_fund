@@ -2396,3 +2396,63 @@ html[data-theme="light"] .picker-option[aria-selected="true"] { background: var(
 @media (max-width: 900px) {
   .holder-market-layout { grid-template-columns: 1fr; }
 }
+
+/* --------------------------------------------- search inputs & stock list --- */
+/* 搜索框：图标垂直居中，文案留出固定左侧间距（覆盖浅色主题的 padding 简写） */
+.input-group { position: relative; }
+.input-group .icon,
+html[data-theme="light"] .input-group .icon {
+  position: absolute;
+  left: 13px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  color: var(--dim);
+  pointer-events: none;
+}
+.input-group .input,
+html[data-theme="light"] .input-group .input {
+  width: 100%;
+  padding-left: 38px;
+}
+html[data-theme="light"] .input-group .input { padding-right: 14px; }
+.global-search .search-icon {
+  top: 50%;
+  transform: translateY(-50%);
+  width: 17px;
+  height: 17px;
+  pointer-events: none;
+}
+.global-search input,
+html[data-theme="light"] .global-search input {
+  padding-left: 42px;
+}
+
+/* 重仓股排行：收窄序号占用并加宽列表卡片 */
+.stocks-layout { grid-template-columns: clamp(390px, 30vw, 430px) minmax(0, 1fr); }
+.stock-list .stock-row {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 10px 9px;
+}
+.stock-list .stock-rank {
+  width: 18px;
+  height: 16px;
+  border-radius: 0;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--dim);
+  padding: 0;
+}
+.stock-list .stock-row.active .stock-rank { background: transparent; color: var(--accent); font-weight: 600; }
+.stock-list .stock-metrics { grid-template-columns: repeat(2, minmax(66px, auto)); gap: 8px; }
+.stock-list .stock-name { gap: 5px; }
+.stock-list .stock-name .stock-code { font-size: 10.5px; }
+@media (max-width: 1180px) {
+  .stocks-layout { grid-template-columns: clamp(330px, 34vw, 360px) minmax(0, 1fr); }
+}
+@media (max-width: 900px) {
+  .stocks-layout { grid-template-columns: 1fr; }
+}
