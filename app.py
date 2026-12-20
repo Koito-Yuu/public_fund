@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import math
+import os
 import re
 import time
 
@@ -13,6 +15,9 @@ from werkzeug.exceptions import HTTPException
 
 from fundlib import datasource as ds
 from fundlib import service, store
+
+# 只读模式：设置 FUND_READONLY=1 后禁用所有写接口（组合保存/删除），适合对外分享
+READ_ONLY = os.environ.get("FUND_READONLY", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _quarter_arg(value: str | None, default: str) -> str:
@@ -36,8 +41,8 @@ def _portfolio_items(items) -> list[dict]:
             weight = float(item.get("weight") or 0)
         except (TypeError, ValueError):
             raise ValueError("基金权重应为数字") from None
-        if weight < 0:
-            raise ValueError("基金权重不能为负数")
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError("基金权重应为非负有限数字")
         cleaned.append(
             {
                 "code": code,
@@ -62,6 +67,8 @@ def create_app() -> Flask:
     @app.before_request
     def start_timer():
         g.started_at = time.time()
+        if READ_ONLY and request.method not in ("GET", "HEAD", "OPTIONS"):
+            return jsonify({"error": "当前为只读模式，写入接口不可用（FUND_READONLY=1）"}), 403
 
     @app.after_request
     def add_headers(response):
@@ -109,8 +116,8 @@ def create_app() -> Flask:
             else:
                 compressed = gzip.compress(data, 6)
                 if etag:
-                    if len(_static_gzip_cache) > 64:
-                        _static_gzip_cache.clear()
+                    if request.path not in _static_gzip_cache and len(_static_gzip_cache) >= 64:
+                        _static_gzip_cache.pop(next(iter(_static_gzip_cache)), None)
                     _static_gzip_cache[request.path] = (etag, compressed)
             if len(compressed) < len(data):
                 response.set_data(compressed)
@@ -130,8 +137,8 @@ def create_app() -> Flask:
                 if compressed is None:
                     compressed = gzip.compress(data, 6)
                     if api_digest:
-                        if len(_api_gzip_cache) > 128:
-                            _api_gzip_cache.clear()
+                        if api_digest not in _api_gzip_cache and len(_api_gzip_cache) >= 128:
+                            _api_gzip_cache.pop(next(iter(_api_gzip_cache)), None)
                         _api_gzip_cache[api_digest] = compressed
                 if len(compressed) < len(data):
                     response.set_data(compressed)
@@ -185,6 +192,10 @@ def create_app() -> Flask:
         if not re.fullmatch(r"\d{6}", code):
             raise ValueError("基金代码应为 6 位数字")
         return jsonify(service.fund_payload(code))
+
+    @app.get("/api/benchmark/<benchmark_id>")
+    def benchmark(benchmark_id: str):
+        return jsonify(service.benchmark_payload(benchmark_id))
 
     @app.get("/api/fund/<code>/report")
     def fund_report(code: str):

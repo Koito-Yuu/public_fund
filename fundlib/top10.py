@@ -121,6 +121,8 @@ def _session() -> requests.Session:
 
 
 def _request(url: str, params: dict, limiter: RateLimiter, tries: int = 3):
+    if store.OFFLINE:
+        raise RuntimeError("离线只读模式：跳过前十大抓取")
     last_error: Exception | None = None
     for attempt in range(tries):
         limiter.wait()
@@ -441,7 +443,7 @@ def available_quarters(count: int = 12) -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build fund top-ten aggregates")
     parser.add_argument(
-        "--quarters", default=",".join(DEFAULT_QUARTERS), help="e.g. 2026Q2,2025Q4"
+        "--quarters", default="", help="e.g. 2026Q2,2025Q4（默认取最近两个全量披露季度）"
     )
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--rate", type=float, default=13.0)
@@ -449,7 +451,10 @@ def main() -> None:
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--no-build", action="store_true")
     args = parser.parse_args()
-    quarters = [q.strip() for q in args.quarters.split(",") if q.strip()]
+    raw_quarters = args.quarters.strip() or ",".join(
+        [q for q in ds.recent_quarters(8) if ds.disclosure_kind(q) == "full"][:2]
+    ) or ",".join(DEFAULT_QUARTERS)
+    quarters = [q.strip() for q in raw_quarters.split(",") if q.strip()]
     if not args.no_build:
         build_quarters(
             quarters,

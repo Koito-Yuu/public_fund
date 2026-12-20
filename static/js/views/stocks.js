@@ -1,21 +1,25 @@
 import { api } from "../api.js";
 import { C, axisX, axisY, disposeCharts, gaugeChart, lineChart, makeChart, palette, tooltipStyle } from "../charts.js";
-import { $, $$, debounce, escapeHtml, fmtInt, fmtPct, fmtYi, pageLoading, toast, tone } from "../utils.js";
+import { $, $$, debounce, escapeHtml, fmtInt, fmtPct, fmtPctHtml, fmtYi, fmtYiHtml, pageLoading, toast, tone } from "../utils.js";
 
-function stockChange(pct, delta = null, unit = "", digits = 1, isNew = false) {
-  const parts = [];
-  if (delta !== null && delta !== undefined) {
-    const absolute = Number(delta).toLocaleString("en-US", {
-      minimumFractionDigits: digits,
-      maximumFractionDigits: digits,
-    });
-    parts.push(`${delta > 0 ? "+" : ""}${absolute}${unit}`);
-  }
-  if (pct !== null && pct !== undefined) {
-    parts.push(`${pct > 0 ? "+" : ""}${Number(pct).toFixed(1)}%`);
-  }
-  if (!parts.length) return isNew ? "<i>新进</i>" : "—";
-  return `<i>${isNew ? "新进" : "环比"}</i>${parts.join(" · ")}`;
+function stockChange(pct, isNew = false) {
+  if (isNew) return "新进";
+  if (pct === null || pct === undefined) return "—";
+  return `${pct > 0 ? "+" : ""}${Number(pct).toFixed(1)}%`;
+}
+
+function changeLabel(pct, isNew = false) {
+  const text = stockChange(pct, isNew);
+  return text === "新进" || text === "—" ? text : `环比 ${text}`;
+}
+
+function changeTitle(pct, delta, unit, isNew) {
+  if (isNew) return "本期新进前十大";
+  if (pct === null || pct === undefined) return "上期无可比数据";
+  const pctText = `${pct > 0 ? "+" : ""}${Number(pct).toFixed(1)}%`;
+  if (delta === null || delta === undefined) return `环比 ${pctText}`;
+  const abs = Math.abs(Number(delta)).toLocaleString("en-US", { maximumFractionDigits: 1 });
+  return `环比 ${pctText}（${delta > 0 ? "+" : "-"}${abs} ${unit}）`;
 }
 
 function shortQuarter(label) {
@@ -30,31 +34,30 @@ function shortQuarter(label) {
 
 function listHtml(rows, selected) {
   if (!rows.length) return '<div class="empty">没有符合条件的重仓股</div>';
-  return rows.map((row, index) => `
-    <div class="stock-row ${row.code === selected ? "active" : ""}" data-code="${row.code}">
-      <div class="stock-rank">${index + 1}</div>
-      <div class="stock-main">
-        <div class="stock-name"><span class="stock-name-text">${escapeHtml(row.name)}</span> <span class="stock-code">${row.code}</span></div>
-        <div class="stock-sub">${escapeHtml(row.industry_l2 || row.industry || "—")}</div>
-      </div>
-      <div class="stock-nums">
-        <div class="stock-metric" title="前十大重仓基金数及环比变化">
-          <div class="stock-metric-top"><span class="stock-metric-label">基金数</span><b>${fmtInt(row.fund_count)}<small>只</small></b></div>
-          <span class="stock-change ${tone(row.fund_count_qoq)}">${stockChange(row.fund_count_qoq, row.fund_count_delta, "只", 0, row.fund_count_new)}</span>
-        </div>
-        <div class="stock-metric" title="前十大重仓持仓市值及环比变化">
-          <div class="stock-metric-top"><span class="stock-metric-label">市值</span><b>${fmtYi(row.value)}</b></div>
-          <span class="stock-change ${tone(row.value_qoq)}">${stockChange(row.value_qoq, row.value_delta, "亿", 1, row.value_new)}</span>
-        </div>
-      </div>
-    </div>`).join("");
-}
-
-function stockInsightsHtml(insights) {
-  return `<div class="insights mt-16">${(insights || []).map((item) => `<div class="insight ${item.level}">
-    <span class="insight-dot"></span>
-    <div><div class="insight-title">${escapeHtml(item.title)}</div><div class="insight-text">${escapeHtml(item.text)}</div></div>
-  </div>`).join("")}</div>`;
+  return rows.map((row, index) => {
+    const countTone = row.fund_count_new ? "up" : tone(row.fund_count_qoq);
+    const valueTone = row.value_new ? "up" : tone(row.value_qoq);
+    return `
+    <button type="button" class="stock-row ${row.code === selected ? "active" : ""}" data-code="${row.code}">
+      <span class="stock-rank">${index + 1}</span>
+      <span class="stock-main">
+        <span class="stock-name"><span class="stock-name-text">${escapeHtml(row.name)}</span><span class="stock-code">${row.code}</span></span>
+        <span class="stock-sub">${escapeHtml(row.industry_l2 || row.industry || "—")}</span>
+      </span>
+      <span class="stock-metrics">
+        <span class="stock-metric" title="前十大重仓基金数 · ${escapeHtml(changeTitle(row.fund_count_qoq, row.fund_count_delta, "只", row.fund_count_new))}">
+          <span class="stock-metric-label">前十大基金数</span>
+          <span class="stock-metric-value">${fmtInt(row.fund_count)}<span class="unit">只</span></span>
+          <span class="stock-metric-change ${countTone}">${escapeHtml(changeLabel(row.fund_count_qoq, row.fund_count_new))}</span>
+        </span>
+        <span class="stock-metric" title="前十大持仓市值 · ${escapeHtml(changeTitle(row.value_qoq, row.value_delta, "亿", row.value_new))}">
+          <span class="stock-metric-label">前十大持仓市值</span>
+          <span class="stock-metric-value">${fmtYiHtml(row.value)}</span>
+          <span class="stock-metric-change ${valueTone}">${escapeHtml(changeLabel(row.value_qoq, row.value_new))}</span>
+        </span>
+      </span>
+    </button>`;
+  }).join("");
 }
 
 function rankLabel(rank, pct) {
@@ -73,12 +76,12 @@ function priceRiskHtml(data) {
       <div class="stock-price-layout">
         <div id="stockPriceChart" class="chart" style="height:230px"></div>
         <div class="stock-price-stats">
-          <div class="stat"><div class="stat-label">近1年收益</div><div class="stat-value ${tone(metrics.total_return)}">${fmtPct(metrics.total_return)}</div></div>
-          <div class="stat"><div class="stat-label">年化波动</div><div class="stat-value">${fmtPct(metrics.volatility, 2, false)}</div></div>
-          <div class="stat"><div class="stat-label">最大回撤</div><div class="stat-value down">${fmtPct(metrics.max_drawdown)}</div></div>
+          <div class="stat"><div class="stat-label">近1年收益</div><div class="stat-value ${tone(metrics.total_return)}">${fmtPctHtml(metrics.total_return)}</div></div>
+          <div class="stat"><div class="stat-label">年化波动</div><div class="stat-value">${fmtPctHtml(metrics.volatility, 2, false)}</div></div>
+          <div class="stat"><div class="stat-label">最大回撤</div><div class="stat-value down">${fmtPctHtml(metrics.max_drawdown)}</div></div>
           <div class="stat"><div class="stat-label">夏普比率</div><div class="stat-value">${metrics.sharpe ?? "—"}</div></div>
-          <div class="stat"><div class="stat-label">年化超额</div><div class="stat-value ${tone(stats.excess_annual)}">${fmtPct(stats.excess_annual)}</div></div>
-          <div class="stat"><div class="stat-label">β / α</div><div class="stat-value">${stats.beta ?? "—"} / ${stats.alpha === null || stats.alpha === undefined ? "—" : fmtPct(stats.alpha)}</div></div>
+          <div class="stat"><div class="stat-label">年化超额</div><div class="stat-value ${tone(stats.excess_annual)}">${fmtPctHtml(stats.excess_annual)}</div></div>
+          <div class="stat"><div class="stat-label">β / α</div><div class="stat-value">${stats.beta ?? "—"} / ${stats.alpha === null || stats.alpha === undefined ? "—" : fmtPctHtml(stats.alpha)}</div></div>
         </div>
       </div>
       <div class="note">价格风险用于观察个股自身波动与相对沪深300的表现；公募持仓变化可能存在披露滞后，二者应分开解读。</div>
@@ -108,7 +111,6 @@ function detailHtml(data) {
   const history = data.history || [];
   const industryL1 = data.industry || "—";
   const industryL2 = data.industry_l2 || industryL1;
-  const scope = "前十大";
   const fcQoq = latest?.fund_count_qoq;
   const valueQoq = latest?.value_qoq;
   const prevTitle = latest?.prev_label ? `前十大环比：较 ${latest.prev_label}` : "上一季度前十大重仓数据暂不可得";
@@ -118,11 +120,11 @@ function detailHtml(data) {
         <div class="detail-hero">
           <div>
             <div class="flex wrap" style="gap:9px">
-              <h2 style="margin:0;font-size:24px;letter-spacing:-.01em">${escapeHtml(data.name)}</h2>
+              <h2 style="margin:0;font-size:20px;font-weight:700;letter-spacing:-.02em">${escapeHtml(data.name)}</h2>
               <span class="badge badge-teal">${escapeHtml(industryL2)}</span>
               ${industryL2 !== industryL1 ? `<span class="badge badge-dim">${escapeHtml(industryL1)}</span>` : ""}
             </div>
-            <div class="fund-meta" style="margin-top:8px">${data.code} · 最新报告期 ${latest.quarter} · 前十大重仓口径 · 数据来自全市场基金季报聚合${data.fallback ? ` · 所选 ${escapeHtml(data.requested_quarter || "")} 无该股数据，展示最近可用报告期` : ""}</div>
+            <div class="fund-meta" style="margin-top:8px">${data.code} · 最新报告期 ${latest.quarter}${data.fallback ? ` · 所选 ${escapeHtml(data.requested_quarter || "")} 暂无数据` : ""}</div>
           </div>
           <div class="right">
             <div class="quote-price ${tone(quote.pct)}">${quote.price !== null && quote.price !== undefined ? `¥${Number(quote.price).toFixed(2)}` : "—"}</div>
@@ -130,18 +132,18 @@ function detailHtml(data) {
             <div class="quote-meta">
               <div>PE<strong>${quote.pe ?? "—"}</strong></div>
               <div>PB<strong>${quote.pb ?? "—"}</strong></div>
-              <div>总市值<strong>${quote.mktcap ? fmtYi(quote.mktcap) : "—"}</strong></div>
-              <div>流通市值<strong>${quote.float_cap ? fmtYi(quote.float_cap) : "—"}</strong></div>
+              <div>总市值<strong>${quote.mktcap ? fmtYiHtml(quote.mktcap) : "—"}</strong></div>
+              <div>流通市值<strong>${quote.float_cap ? fmtYiHtml(quote.float_cap) : "—"}</strong></div>
             </div>
           </div>
         </div>
         <div class="stats-strip stock-stats mt-16">
-          <div class="stat" title="重仓该股的前十大基金数"><div class="stat-label">前十大基金数</div><div class="stat-value">${fmtInt(latest.fund_count)}<span class="tiny dim"> 只</span></div></div>
-          <div class="stat" title="前十大基金合计持仓市值"><div class="stat-label">前十大持仓市值</div><div class="stat-value">${fmtYi(latest.value)}</div></div>
-          <div class="stat" title="${prevTitle}"><div class="stat-label">基金数环比</div><div class="stat-value ${tone(fcQoq)}">${fcQoq === null || fcQoq === undefined ? (latest.fund_count_new ? "新进" : "—") : fmtPct(fcQoq, 1)}</div><div class="stat-aux">${latest.fund_count_delta === null || latest.fund_count_delta === undefined ? "—" : `${latest.fund_count_delta > 0 ? "+" : ""}${Number(latest.fund_count_delta).toLocaleString("en-US", { maximumFractionDigits: 0 })} 只`}</div></div>
-          <div class="stat" title="${prevTitle}"><div class="stat-label">市值环比</div><div class="stat-value ${tone(valueQoq)}">${valueQoq === null || valueQoq === undefined ? (latest.value_new ? "新进" : "—") : fmtPct(valueQoq, 1)}</div><div class="stat-aux">${latest.value_delta === null || latest.value_delta === undefined ? "—" : `${latest.value_delta > 0 ? "+" : ""}${Number(latest.value_delta).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 亿`}</div></div>
-          <div class="stat" title="前十大持仓市值 / 当前流通市值"><div class="stat-label">前十大/流通</div><div class="stat-value">${latest.crowding === null || latest.crowding === undefined ? "—" : `${Number(latest.crowding).toFixed(2)}%`}</div></div>
-          <div class="stat" title="占全市场基金前十大重仓总市值"><div class="stat-label">前十大市值占比</div><div class="stat-value">${latest.market_share === null || latest.market_share === undefined ? "—" : `${Number(latest.market_share).toFixed(2)}%`}</div></div>
+          <div class="stat" title="重仓该股的前十大基金数"><div class="stat-label">前十大基金数</div><div class="stat-value">${fmtInt(latest.fund_count)}<span class="unit">只</span></div></div>
+          <div class="stat" title="前十大基金合计持仓市值"><div class="stat-label">前十大持仓市值</div><div class="stat-value">${fmtYiHtml(latest.value)}</div></div>
+          <div class="stat" title="${prevTitle}"><div class="stat-label">前十大基金数环比</div><div class="stat-value ${tone(fcQoq)}">${fcQoq === null || fcQoq === undefined ? (latest.fund_count_new ? "新进" : "—") : fmtPctHtml(fcQoq, 1)}</div><div class="stat-aux">${latest.fund_count_delta === null || latest.fund_count_delta === undefined ? "—" : `${latest.fund_count_delta > 0 ? "+" : ""}${Number(latest.fund_count_delta).toLocaleString("en-US", { maximumFractionDigits: 0 })} 只`}</div></div>
+          <div class="stat" title="${prevTitle}"><div class="stat-label">前十大市值环比</div><div class="stat-value ${tone(valueQoq)}">${valueQoq === null || valueQoq === undefined ? (latest.value_new ? "新进" : "—") : fmtPctHtml(valueQoq, 1)}</div><div class="stat-aux">${latest.value_delta === null || latest.value_delta === undefined ? "—" : `${latest.value_delta > 0 ? "+" : ""}${Number(latest.value_delta).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 亿`}</div></div>
+          <div class="stat" title="前十大持仓市值 / 当前流通市值"><div class="stat-label">前十大/流通</div><div class="stat-value">${latest.crowding === null || latest.crowding === undefined ? "—" : `${Number(latest.crowding).toFixed(2)}<span class="unit">%</span>`}</div></div>
+          <div class="stat" title="占全市场基金前十大重仓总市值"><div class="stat-label">前十大市值占比</div><div class="stat-value">${latest.market_share === null || latest.market_share === undefined ? "—" : `${Number(latest.market_share).toFixed(2)}<span class="unit">%</span>`}</div></div>
           <div class="stat" title="全市场前十大重仓股中按持有基金数排名"><div class="stat-label">基金数排名</div><div class="stat-value rank-value">${rankLabel(latest.rank_count, latest.rank_count_pct)}</div></div>
           <div class="stat" title="全市场前十大重仓股中按持仓市值排名"><div class="stat-label">市值排名</div><div class="stat-value rank-value">${rankLabel(latest.rank_value, latest.rank_value_pct)}</div></div>
         </div>
@@ -151,19 +153,16 @@ function detailHtml(data) {
     <div class="grid stock-detail-grid mt-16">
       <div class="card span-8">
         <div class="card-head">
-          <div><h3 class="card-title">公募持仓轨迹</h3><p class="card-sub">最近 ${history.length} 个报告期 · 前十大基金数（左轴）与持仓市值（右轴）</p></div>
-          <span class="badge badge-teal">${scope}</span>
+          <div><h3 class="card-title">公募持仓轨迹</h3><p class="card-sub">最近 ${history.length} 个报告期 · 基金数（左轴）与持仓市值（右轴）</p></div>
         </div>
         <div class="card-body">
           <div id="stockHistoryChart" class="chart" style="height:300px"></div>
-          <div class="note">所有报告期均按基金前十大重仓口径；Q2 / Q4 由基金中报 / 年报持仓还原前十大，与 Q1 / Q3 可直接比较。仅展示已构建数据的报告期，缺失季度不参与环比。</div>
         </div>
       </div>
       <div class="card span-4">
         <div class="card-head"><div><h3 class="card-title">持仓拥挤度</h3><p class="card-sub">前十大持仓市值 / 当前流通市值</p></div></div>
         <div class="card-body">
           <div id="crowdGauge" class="chart" style="height:185px"></div>
-          <div class="note">按当前流通市值估算；历史报告期的流通股本可能变化，该比例用于观察量级与趋势，不作精确估值。</div>
           <div class="chart mt-8" id="ratioTrend" style="height:110px"></div>
         </div>
       </div>
@@ -171,7 +170,7 @@ function detailHtml(data) {
         <div class="card-head"><div><h3 class="card-title">报告期明细</h3><p class="card-sub">前十大重仓聚合 · 环比上一季度</p></div></div>
         <div class="card-body">
           <div class="data-table-wrap"><table class="data-table">
-            <thead><tr><th>报告期</th><th class="num">前十大基金数</th><th class="num">基金数环比</th><th class="num">前十大市值</th><th class="num">市值环比</th><th class="num">前十大/流通</th></tr></thead>
+            <thead><tr><th>报告期</th><th class="num">前十大基金数</th><th class="num">前十大基金数环比</th><th class="num">前十大市值</th><th class="num">前十大市值环比</th><th class="num">前十大/流通</th></tr></thead>
             <tbody>${[...history].reverse().map((row) => `<tr>
               <td title="${escapeHtml(row.label)}">${shortQuarter(row.label)}</td>
               <td class="num">${fmtInt(row.fund_count)}</td>
@@ -181,7 +180,6 @@ function detailHtml(data) {
               <td class="num">${row.crowding === null || row.crowding === undefined ? "—" : `${Number(row.crowding).toFixed(2)}%`}</td>
             </tr>`).join("")}</tbody>
           </table></div>
-          <div class="note mt-8">所有报告期均按基金前十大重仓口径；Q2 / Q4 由基金中报 / 年报持仓还原前十大。</div>
         </div>
       </div>
       <div class="card span-5">
@@ -192,7 +190,6 @@ function detailHtml(data) {
             <span class="legend-val">${fmtInt(peer.fund_count)} 只 <span class="stock-change ${tone(peer.fund_count_qoq)}">${stockChange(peer.fund_count_qoq)}</span></span>
             <span class="legend-delta dim">${fmtYi(peer.value)}</span>
           </div>`).join("")}</div>` : '<div class="empty">暂无同行业数据</div>'}
-          ${stockInsightsHtml((data.insights || []).slice(0, 4))}
         </div>
       </div>
       ${priceRiskHtml(data)}
@@ -234,27 +231,37 @@ export async function render(el, params, state) {
     </div>
     <div class="stocks-layout">
       <div class="card stock-list-card">
-        <div class="card-head"><div><h3 class="card-title">重仓股排行</h3><p class="card-sub" id="stockListSub">加载中…</p></div><span class="badge badge-dim" id="stockScopeBadge">—</span></div>
+        <div class="card-head stock-list-head">
+          <div>
+            <h3 class="card-title">重仓股排行</h3>
+            <p class="card-sub" id="stockListSub">加载中…</p>
+          </div>
+        </div>
         <div class="card-body">
-          <div class="input-group"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="stockSearch" placeholder="搜索股票代码或名称"></div>
-          <div class="stock-tools mt-8">
-            <label class="stock-tools-field">
-              <svg class="icon"><use href="#i-filter"/></svg>
+          <div class="input-group stock-search">
+            <svg class="icon"><use href="#i-search"/></svg>
+            <input class="input" id="stockSearch" placeholder="搜索股票代码或名称" autocomplete="off" aria-label="搜索股票">
+          </div>
+          <div class="stock-tools">
+            <label class="stock-tool">
+              <span class="stock-tool-label">行业</span>
               <select class="select" id="stockIndustry" aria-label="筛选行业"><option value="">全部行业</option></select>
             </label>
-            <label class="stock-tools-field stock-sort-field">
-              <svg class="icon"><use href="#i-sort"/></svg>
-              <select class="select" id="stockSort" aria-label="排序字段" title="全市场前十大重仓股按所选指标排序，展示前 300 只；变化项为前十大重仓环比">
+            <label class="stock-tool">
+              <span class="stock-tool-label">排序</span>
+              <select class="select" id="stockSort" aria-label="排序字段">
                 <option value="fund_count_delta">基金数环比</option>
                 <option value="value_delta">市值环比</option>
                 <option value="fund_count">前十大基金数</option>
                 <option value="value">前十大市值</option>
               </select>
             </label>
-            <button class="stock-order-btn" id="stockOrderBtn" title="降序">降序</button>
+            <button class="stock-order-btn" id="stockOrderBtn" type="button" title="降序" aria-label="切换排序方向">
+              <svg class="icon"><use href="#i-sort"/></svg><span id="stockOrderText">降序</span>
+            </button>
           </div>
           <div class="stock-basis-note" id="stockChangeBasis"></div>
-          <div class="stock-list mt-8" id="stockList"><div class="skeleton" style="height:300px"></div></div>
+          <div class="stock-list" id="stockList"><div class="skeleton" style="height:280px"></div></div>
         </div>
       </div>
       <div id="stockDetail">${pageLoading()}</div>
@@ -271,13 +278,10 @@ export async function render(el, params, state) {
       const data = await api.stocks({ quarter, limit: 300, q: keyword, industry, sort, order });
       if (currentList !== listRequest || !el.isConnected) return;
       rows = data.rows;
-      const scopeBadge = $("#stockScopeBadge");
-      scopeBadge.textContent = "前十大";
-      scopeBadge.className = "badge badge-teal";
-      $("#stockListSub").textContent = `${data.as_of} · ${data.total.toLocaleString("en-US")} 只 · 展示前 ${data.rows.length} 只`;
+      $("#stockListSub").textContent = `${data.as_of} · 共 ${data.total.toLocaleString("en-US")} 只 · 显示前 ${data.rows.length} 只`;
       $("#stockChangeBasis").textContent = data.prev_label
-        ? `前十大重仓环比：较 ${data.prev_label}`
-        : "前十大重仓口径 · 上一季度数据暂不可得";
+        ? `环比基准：${data.prev_label}`
+        : "暂无上一季度数据";
       const select = $("#stockIndustry");
       select.innerHTML = '<option value="">全部行业</option>' + data.industries
         .map((item) => `<option value="${escapeHtml(item.name)}">${escapeHtml(item.name)}（${item.count}）</option>`)
@@ -305,7 +309,7 @@ export async function render(el, params, state) {
 
   const filteredRows = () => {
     let list = rows.filter((row) => {
-      if (industry && row.industry !== industry) return false;
+      if (industry && row.industry !== industry && row.industry_l1 !== industry) return false;
       if (keyword && !`${row.name}${row.code}`.toLowerCase().includes(keyword.toLowerCase())) return false;
       return true;
     });
@@ -441,7 +445,10 @@ export async function render(el, params, state) {
     const button = $("#stockOrderBtn");
     if (!button) return;
     const isChange = sort === "fund_count_delta" || sort === "value_delta";
-    button.textContent = order === "desc" ? "降序" : "升序";
+    const label = order === "desc" ? "降序" : "升序";
+    const textNode = $("#stockOrderText");
+    if (textNode) textNode.textContent = label;
+    else button.textContent = label;
     button.title = isChange
       ? (order === "desc" ? "降序：从增加最多排到减少最多；点击切换升序" : "升序：从减少最多排到增加最多；点击切换降序")
       : (order === "desc" ? "降序：从高到低；点击切换升序" : "升序：从低到高；点击切换降序");

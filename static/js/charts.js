@@ -1,6 +1,6 @@
 import { escapeHtml } from "./utils.js";
 
-const UI_FONT = '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+export const UI_FONT = '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif';
 const NUM_FONT = UI_FONT;
 
 const THEMES = {
@@ -30,6 +30,8 @@ const THEMES = {
       accentFade: "rgba(75,214,196,.08)",
       accentArea: "rgba(75,214,196,.26)",
       accentFade0: "rgba(75,214,196,0)",
+      upArea: "rgba(242,85,106,.30)",
+      upFade0: "rgba(242,85,106,0)",
       goldFade: "rgba(227,180,103,.05)",
       heatColors: ["#22c08b", "#0f2a2a", "#10151f", "#2c2438", "#f2556a"],
       heatBorder: "#0b1018",
@@ -73,6 +75,8 @@ const THEMES = {
       accentFade: "rgba(15,157,143,.10)",
       accentArea: "rgba(15,157,143,.18)",
       accentFade0: "rgba(15,157,143,0)",
+      upArea: "rgba(217,45,74,.22)",
+      upFade0: "rgba(217,45,74,0)",
       goldFade: "rgba(168,116,29,.07)",
       heatColors: ["#0f9d6b", "#dff3ec", "#ffffff", "#fbe4e8", "#d92d4a"],
       heatBorder: "#ffffff",

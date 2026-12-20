@@ -27,7 +27,7 @@ export async function render(el) {
               <tr><td>东方财富数据中心</td><td>全市场基金重仓股聚合、基金公司管理规模</td></tr>
               <tr><td>雪球基金</td><td>基金基础信息、阶段业绩与同类排名</td></tr>
               <tr><td>东方财富 F10</td><td>个股所属申万一级 / 二级行业</td></tr>
-              <tr><td>腾讯行情</td><td>股票最新价、涨跌幅、PE、PB、总市值 / 流通市值</td></tr>
+              <tr><td>akshare 行情接口</td><td>股票最新价、涨跌幅、PE、PB、总市值 / 流通市值、个股前复权日线、指数与基准行情（底层来自东方财富 / 腾讯证券等公开行情源）</td></tr>
               <tr><td>巨潮资讯</td><td>基金报告期行业配置（证监会门类）</td></tr>
             </tbody>
           </table>
@@ -41,7 +41,7 @@ export async function render(el) {
             <div class="insight warn"><span class="insight-dot"></span><div><div class="insight-title">重仓股透视统一前十大口径</div><div class="insight-text">Q2 / Q4 的全量披露会让“持有基金数”显著高于 Q1 / Q3。重仓股透视不再混用全量数据，而是从每只基金的中报 / 年报持仓中还原前十大，再按相邻季度计算真实环比；市场全景的全量披露跳变仍用同比观察。</div></div></div>
             <div class="insight warn"><span class="insight-dot"></span><div><div class="insight-title">持仓天然滞后</div><div class="insight-text">报告期结束后 15 个工作日才披露，基金经理可能已调仓。持仓分析用于理解风格与结构，不等于实时仓位。</div></div></div>
             <div class="insight warn"><span class="insight-dot"></span><div><div class="insight-title">内部持有 ≠ 基金公司自购</div><div class="insight-text">“内部持有”是基金公司员工/管理层持有本基金份额的公开披露口径，是接近“自购”的代理指标，不等同于基金公司用自有资金申购；机构占比变化也可能来自场内交易或份额锁定。</div></div></div>
-            <div class="insight info"><span class="insight-dot"></span><div><div class="insight-title">收益与任期口径</div><div class="insight-text">曲线统一使用“区间累计收益率（起点 0%）”，风险指标基于累计净值；夏普按 1.5% 无风险利率年化。经理任期收益按任职起始日切分，年化为几何年化；沪深300 基准仅覆盖可获取的行情区间，未覆盖任期会明确标注。</div></div></div>
+            <div class="insight info"><span class="insight-dot"></span><div><div class="insight-title">收益与任期口径</div><div class="insight-text">曲线统一使用“区间累计收益率（起点 0%）”，风险指标基于累计净值；夏普按 1.5% 无风险利率年化。基金详情可选沪深300、上证指数、中证500等常见指数作为基准，基准曲线使用指数发布以来的完整行情（区间早于指数发布日时自首个交易日起显示）。经理任期收益按任职起始日切分，年化为几何年化；任期超额以沪深300计算，未覆盖任期会明确标注。</div></div></div>
             <div class="insight info"><span class="insight-dot"></span><div><div class="insight-title">定期报告为原文摘录</div><div class="insight-text">季报 / 年报观点来自公告原文，按“投资策略与运作分析、业绩表现、后市展望”分段提取；不同基金的披露详略不同，年报可能比季报多出展望段落。公告正文缺失时会回退为“暂无原文”。</div></div></div>
           </div>
         </div>

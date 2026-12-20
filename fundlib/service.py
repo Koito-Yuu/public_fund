@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
@@ -30,6 +32,47 @@ def _fmt_ts(ts: float | None) -> str | None:
     if not ts:
         return None
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+_refresh_inflight: set[str] = set()
+_refresh_guard = threading.Lock()
+
+
+def _spawn_refresh(tag: str, fn) -> None:
+    """后台刷新过期缓存（stale-while-revalidate），同一 key 同时只允许一个刷新任务。"""
+    with _refresh_guard:
+        if tag in _refresh_inflight:
+            return
+        _refresh_inflight.add(tag)
+
+    def _run():
+        try:
+            fn()
+        except Exception:  # 后台刷新失败时保留旧缓存，下一轮再试
+            pass
+        finally:
+            with _refresh_guard:
+                _refresh_inflight.discard(tag)
+
+    threading.Thread(target=_run, daemon=True, name=f"refresh:{tag}").start()
+
+
+def _bounded_get(cache: dict, key):
+    """读取并把命中的 key 移到末尾，实现近似 LRU。"""
+    if key not in cache:
+        return None
+    value = cache.pop(key)
+    cache[key] = value
+    return value
+
+
+def _bounded_put(cache: dict, key, value, limit: int) -> None:
+    """写入固定容量的内存缓存，超出时淘汰最久未使用的项。"""
+    if key in cache:
+        cache.pop(key)
+    elif len(cache) >= limit:
+        cache.pop(next(iter(cache)), None)
+    cache[key] = value
 
 
 def _pct_change(now, prev):
@@ -146,10 +189,11 @@ def _find_rank_1y(achievement: list[dict]):
     return (None, None, None)
 
 
-def _enrich_holdings(stocks: list[dict], quotes: dict, actions: dict | None = None) -> list[dict]:
+def _enrich_holdings(stocks: list[dict], quotes: dict, changes: dict | None = None) -> list[dict]:
     out = []
     for stock in stocks:
         quote = quotes.get(stock["code"]) or {}
+        change = (changes or {}).get(stock["code"]) or {}
         item = {
             **stock,
             "industry": quote.get("industry_l2") or quote.get("industry") or "未分类",
@@ -159,7 +203,9 @@ def _enrich_holdings(stocks: list[dict], quotes: dict, actions: dict | None = No
             "pe": quote.get("pe"),
             "pb": quote.get("pb"),
             "mktcap": quote.get("mktcap"),
-            "action": (actions or {}).get(stock["code"]),
+            "action": change.get("action"),
+            "weight_prev": change.get("weight_prev"),
+            "weight_delta": change.get("weight_delta"),
         }
         out.append(item)
     return out
@@ -225,18 +271,44 @@ def _industry_items(current: dict[str, float], previous: dict[str, float] | None
 _market_cache: dict[str, tuple[float, float, dict]] = {}
 
 
-def market_payload(quarter: str) -> dict:
+def _market_disclosure(quarter: str) -> tuple[bool, str]:
+    kind = ds.disclosure_kind(quarter)
+    partial = ds.disclosure_window(quarter)
+    text = "中报 / 年报为全量持仓披露，一季报 / 三季报仅披露前十大重仓股；跨季计数对比默认采用同比口径。"
+    if kind == "full":
+        text += " 当前所选报告期为全量披露口径。"
+    if partial:
+        text += " 当前报告期处于披露窗口，数据仍在持续更新。"
+    return partial, text
+
+
+def _with_disclosure(payload: dict, quarter: str) -> dict:
+    """partial 与披露提示与当前日期相关，命中缓存时也重新计算，避免旧缓存常驻提示。"""
+    partial, disclosure = _market_disclosure(quarter)
+    if payload.get("partial") == partial and payload.get("disclosure") == disclosure:
+        return payload
+    return {**payload, "partial": partial, "disclosure": disclosure}
+
+
+def market_payload(quarter: str, refresh: bool = False) -> dict:
     ts = store.market_quarter_ts(quarter) or 0
-    cached = _market_cache.get(quarter)
-    if cached and time.time() - cached[0] < 300 and cached[1] == ts:
-        return cached[2]
     cache_key = f"payload:market:v4:{quarter}:{int(ts)}"
-    stored = store.cache_get(cache_key, 6 * 3600)
-    if not stored and store.OFFLINE:
-        stored = store.cache_get_prefix(f"payload:market:v4:{quarter}:")
-    if stored:
-        _market_cache[quarter] = (time.time(), ts, stored)
-        return stored
+    if not refresh:
+        cached = _bounded_get(_market_cache, quarter)
+        if cached and time.time() - cached[0] < 300 and cached[1] == ts:
+            return _with_disclosure(cached[2], quarter)
+        stored = store.cache_get(cache_key, 6 * 3600)
+        if not stored and store.OFFLINE:
+            stored = store.cache_get_prefix(f"payload:market:v4:{quarter}:")
+        if stored:
+            _bounded_put(_market_cache, quarter, (time.time(), ts, stored), 16)
+            return _with_disclosure(stored, quarter)
+        if not store.OFFLINE:
+            stale = store.cache_get(cache_key)
+            if stale:
+                _bounded_put(_market_cache, quarter, (time.time(), ts, stale), 16)
+                _spawn_refresh(f"market:{quarter}", lambda: market_payload(quarter, refresh=True))
+                return _with_disclosure(stale, quarter)
 
     rows = ds.market_quarter(quarter)
     if not rows:
@@ -259,6 +331,15 @@ def market_payload(quarter: str) -> dict:
     trend_quarters = sorted([q for q in store.market_quarters() if q <= quarter])[-6:]
     if quarter not in trend_quarters:
         trend_quarters = sorted(set(trend_quarters + [quarter]))[-6:]
+    # 每个季度只读取一次全表，后续行业趋势直接复用，避免 8×6 次重复扫描。
+    rows_by_quarter: dict[str, list[dict]] = {}
+    for q in trend_quarters:
+        if q == quarter:
+            rows_by_quarter[q] = rows
+        elif q == prev_q and prev_rows:
+            rows_by_quarter[q] = prev_rows
+        else:
+            rows_by_quarter[q] = store.market_rows(q)
 
     quote_codes = set()
     for row in sorted(rows, key=lambda r: r.get("hold_value") or 0, reverse=True)[:600]:
@@ -268,7 +349,7 @@ def market_payload(quarter: str) -> dict:
     for row in prev_rows[:300]:
         quote_codes.add(row["code"])
     for q in trend_quarters:
-        for row in store.market_rows(q)[:200]:
+        for row in rows_by_quarter[q][:200]:
             quote_codes.add(row["code"])
     quotes = ds.stock_quotes(list(quote_codes))
 
@@ -276,18 +357,19 @@ def market_payload(quarter: str) -> dict:
     prev_share = _industry_share_map(prev_rows, quotes)[0] if prev_rows else None
     industry = _industry_items(current_share, prev_share, limit=12)
 
+    # 每个季度的行业占比只算一次
+    shares_by_quarter = {
+        q: _industry_share_map(rows_by_quarter[q], quotes)[0] for q in trend_quarters
+    }
     trend_series = []
     top_names = [i["name"] for i in industry if i["name"] not in ("其他", "未分类")][:8]
     for name in top_names:
-        series_values = []
-        for q in trend_quarters:
-            q_rows = store.market_rows(q)
-            if not q_rows:
-                series_values.append(None)
-                continue
-            share = _industry_share_map(q_rows, quotes)[0].get(name)
-            series_values.append(_num(share, 2))
-        trend_series.append({"name": name, "values": series_values})
+        trend_series.append(
+            {
+                "name": name,
+                "values": [_num(shares_by_quarter[q].get(name), 2) for q in trend_quarters],
+            }
+        )
 
     bubble = []
     candidates = {r["code"]: r for r in sorted(rows, key=lambda x: x.get("hold_value") or 0, reverse=True)[:120]}
@@ -384,14 +466,8 @@ def market_payload(quarter: str) -> dict:
 
     big_count = sum(1 for r in rows if (r.get("hold_value") or 0) >= 10e9)
     hundred_count = sum(1 for r in rows if (r.get("hold_value") or 0) >= 100e9)
-    latest_q = ds.recent_quarters(1)[0]
-    kind = ds.disclosure_kind(quarter)
-    partial = quarter == latest_q and kind == "top10"
-    disclosure = "中报 / 年报为全量持仓披露，一季报 / 三季报仅披露前十大重仓股；跨季计数对比默认采用同比口径。"
-    if kind == "full":
-        disclosure += " 当前所选报告期为全量披露口径。"
-    if partial:
-        disclosure += " 当前报告期处于披露窗口，数据仍在持续更新。"
+    # 仅当所选报告期仍处于法定披露期内才标记“披露中”，避免整个季度常驻提示
+    partial, disclosure = _market_disclosure(quarter)
 
     payload = {
         "quarter": quarter,
@@ -429,7 +505,7 @@ def market_payload(quarter: str) -> dict:
         "prev_quarter": prev_q if prev_rows else None,
         "updated_at": _fmt_ts(time.time()),
     }
-    _market_cache[quarter] = (time.time(), ts, payload)
+    _bounded_put(_market_cache, quarter, (time.time(), ts, payload), 16)
     store.cache_set(cache_key, payload)
     return payload
 
@@ -637,21 +713,28 @@ def _related_funds(meta: dict, code: str) -> list[dict]:
     return out[:6]
 
 
-def fund_payload(code: str) -> dict:
+def fund_payload(code: str, refresh: bool = False) -> dict:
     code = str(code).zfill(6)
-    cached = _fund_cache.get(code)
-    if cached and time.time() - cached[0] < 1800:
-        return cached[1]
-    stored = store.cache_get(f"payload:fund:v8:{code}", 6 * 3600)
-    if stored:
-        _fund_cache[code] = (time.time(), stored)
-        return stored
+    if not refresh:
+        cached = _bounded_get(_fund_cache, code)
+        if cached and time.time() - cached[0] < 1800:
+            return cached[1]
+        stored = store.cache_get(f"payload:fund:v9:{code}", 6 * 3600)
+        if stored:
+            _bounded_put(_fund_cache, code, (time.time(), stored), 256)
+            return stored
+        if not store.OFFLINE:
+            stale = store.cache_get(f"payload:fund:v9:{code}")
+            if stale:
+                _bounded_put(_fund_cache, code, (time.time(), stale), 256)
+                _spawn_refresh(f"fund:{code}", lambda: fund_payload(code, refresh=True))
+                return stale
 
     universe = ds.universe_map()
     if code not in universe:
         raise ds.NotFoundError(f"未找到基金 {code}")
     meta = universe[code]
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         f_pz = pool.submit(ds.fund_pingzhong, code)
         f_hold = pool.submit(ds.fund_holdings, code)
         f_ind = pool.submit(ds.fund_industry_alloc, code)
@@ -677,7 +760,7 @@ def fund_payload(code: str) -> dict:
     latest = history[0] if history else None
     prev = history[1] if len(history) > 1 else None
     change = an.holding_change(latest["stocks"] if latest else [], prev["stocks"] if prev else [])
-    action_map = {c["code"]: c["action"] for c in change["items"]}
+    change_map = {c["code"]: c for c in change["items"]}
 
     quote_codes = []
     for item in history[:4]:
@@ -686,7 +769,7 @@ def fund_payload(code: str) -> dict:
         quote_codes.extend(s["code"] for s in prev["stocks"])
     quotes = ds.stock_quotes(list(dict.fromkeys(quote_codes)))
 
-    latest_stocks = _enrich_holdings(latest["stocks"], quotes, action_map) if latest else []
+    latest_stocks = _enrich_holdings(latest["stocks"], quotes, change_map) if latest else []
     prev_stocks = _enrich_holdings(prev["stocks"], quotes) if prev else []
     industries = _industry_from_stocks(latest_stocks, quotes)
     prev_industries = _industry_from_stocks(prev_stocks, quotes) if prev_stocks else []
@@ -806,6 +889,7 @@ def fund_payload(code: str) -> dict:
             "drawdown": [sampled_dd.get(p[0]) for p in sampled],
             "benchmark": benchmark,
         },
+        "benchmarks": ds.benchmark_catalog(),
         "metrics": metrics,
         "periods": periods,
         "holdings": {
@@ -861,9 +945,15 @@ def fund_payload(code: str) -> dict:
         "data_note": data_note,
         "updated_at": str(latest_unit_date) if latest_unit_date else _fmt_ts(time.time()),
     }
-    _fund_cache[code] = (time.time(), payload)
-    store.cache_set(f"payload:fund:v8:{code}", payload)
+    _bounded_put(_fund_cache, code, (time.time(), payload), 256)
+    store.cache_set(f"payload:fund:v9:{code}", payload)
     return payload
+
+
+def benchmark_payload(benchmark_id: str) -> dict:
+    if benchmark_id not in ds.BENCHMARK_BY_ID:
+        raise ValueError("未知的基准指数")
+    return ds.benchmark_series(benchmark_id)
 
 
 # ------------------------------------------------------------------ screen ---
@@ -981,7 +1071,7 @@ def _screen_cache_key(params: dict) -> str:
 
 def screen_payload(params: dict) -> dict:
     cache_key = _screen_cache_key(params)
-    cached = _screen_payload_cache.get(cache_key)
+    cached = _bounded_get(_screen_payload_cache, cache_key)
     if cached and time.time() - cached[0] < 30:
         return cached[1]
     universe = ds.fund_universe()
@@ -989,19 +1079,28 @@ def screen_payload(params: dict) -> dict:
     ftype = str(params.get("type") or "").strip()
     category = str(params.get("category") or "").strip()
     company = str(params.get("company") or "").strip()
-    rating_min = params.get("rating")
-    fee_max = params.get("fee_max")
-    r1y_min = params.get("r1y_min")
-    r3y_min = params.get("r3y_min")
-    ytd_min = params.get("ytd_min")
-    inst_min = params.get("inst_min")
-    inst_max = params.get("inst_max")
-    internal_min = params.get("internal_min")
-    scale_min = params.get("scale_min")
-    scale_max = params.get("scale_max")
-    manager_years_min = params.get("manager_years_min")
-    manager_aum_min = params.get("manager_aum_min")
-    established_years_min = params.get("established_years_min")
+    def _num_param(key: str):
+        value = params.get(key)
+        if value in (None, ""):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"筛选条件 {key} 应为数字") from None
+
+    rating_min_v = _num_param("rating")
+    fee_max_v = _num_param("fee_max")
+    r1y_min_v = _num_param("r1y_min")
+    r3y_min_v = _num_param("r3y_min")
+    ytd_min_v = _num_param("ytd_min")
+    inst_min_v = _num_param("inst_min")
+    inst_max_v = _num_param("inst_max")
+    internal_min_v = _num_param("internal_min")
+    scale_min_v = _num_param("scale_min")
+    scale_max_v = _num_param("scale_max")
+    manager_years_min_v = _num_param("manager_years_min")
+    manager_aum_min_v = _num_param("manager_aum_min")
+    established_years_min_v = _num_param("established_years_min")
     only_4433 = str(params.get("four") or "") in ("1", "true", "on")
     holder_only = str(params.get("holder_only") or "") in ("1", "true", "on")
 
@@ -1011,6 +1110,7 @@ def screen_payload(params: dict) -> dict:
 
     rows = []
     for row in _screen_rows():
+        code = row["code"]
         if q and q not in code and q not in str(row.get("name") or "").lower() and q not in str(row.get("manager") or "").lower() and q not in str(row.get("company") or "").lower():
             continue
         if ftype and row.get("type") != ftype:
@@ -1019,35 +1119,35 @@ def screen_payload(params: dict) -> dict:
             continue
         if company and company not in str(row.get("company") or ""):
             continue
-        if rating_min not in (None, "") and (row.get("rating_max") or 0) < float(rating_min):
+        if rating_min_v is not None and (row.get("rating_max") or 0) < rating_min_v:
             continue
-        if fee_max not in (None, "") and (row.get("fee") is None or row["fee"] > float(fee_max)):
+        if fee_max_v is not None and (row.get("fee") is None or row["fee"] > fee_max_v):
             continue
-        if r1y_min not in (None, "") and (row.get("r1y") is None or row["r1y"] < float(r1y_min)):
+        if r1y_min_v is not None and (row.get("r1y") is None or row["r1y"] < r1y_min_v):
             continue
-        if r3y_min not in (None, "") and (row.get("r3y") is None or row["r3y"] < float(r3y_min)):
+        if r3y_min_v is not None and (row.get("r3y") is None or row["r3y"] < r3y_min_v):
             continue
-        if ytd_min not in (None, "") and (row.get("ytd") is None or row["ytd"] < float(ytd_min)):
+        if ytd_min_v is not None and (row.get("ytd") is None or row["ytd"] < ytd_min_v):
             continue
         if only_4433 and not row["four"]:
             continue
         if holder_only and not row["holder_covered"]:
             continue
-        if inst_min not in (None, "") and (row.get("institution") is None or row["institution"] < float(inst_min)):
+        if inst_min_v is not None and (row.get("institution") is None or row["institution"] < inst_min_v):
             continue
-        if inst_max not in (None, "") and (row.get("institution") is None or row["institution"] > float(inst_max)):
+        if inst_max_v is not None and (row.get("institution") is None or row["institution"] > inst_max_v):
             continue
-        if internal_min not in (None, "") and (row.get("internal") is None or row["internal"] < float(internal_min)):
+        if internal_min_v is not None and (row.get("internal") is None or row["internal"] < internal_min_v):
             continue
-        if scale_min not in (None, "") and (row.get("scale") is None or row["scale"] < float(scale_min)):
+        if scale_min_v is not None and (row.get("scale") is None or row["scale"] < scale_min_v):
             continue
-        if scale_max not in (None, "") and (row.get("scale") is None or row["scale"] > float(scale_max)):
+        if scale_max_v is not None and (row.get("scale") is None or row["scale"] > scale_max_v):
             continue
-        if manager_years_min not in (None, "") and (row.get("manager_years") is None or row["manager_years"] < float(manager_years_min)):
+        if manager_years_min_v is not None and (row.get("manager_years") is None or row["manager_years"] < manager_years_min_v):
             continue
-        if manager_aum_min not in (None, "") and (row.get("manager_aum") is None or row["manager_aum"] < float(manager_aum_min)):
+        if manager_aum_min_v is not None and (row.get("manager_aum") is None or row["manager_aum"] < manager_aum_min_v):
             continue
-        if established_years_min not in (None, "") and (row.get("established_years") is None or row["established_years"] < float(established_years_min)):
+        if established_years_min_v is not None and (row.get("established_years") is None or row["established_years"] < established_years_min_v):
             continue
         rows.append(row)
 
@@ -1112,20 +1212,18 @@ def screen_payload(params: dict) -> dict:
         "sort": sort_key,
         "order": order,
     }
-    if len(_screen_payload_cache) > 64:
-        _screen_payload_cache.clear()
-    _screen_payload_cache[cache_key] = (time.time(), payload)
+    _bounded_put(_screen_payload_cache, cache_key, (time.time(), payload), 64)
     return payload
 
 
 # --------------------------------------------------------------- portfolio ---
 
-def _load_fund_bundle(code: str) -> dict:
+def _load_fund_bundle(code: str, universe: dict | None = None) -> dict:
     pingzhong = ds.fund_pingzhong(code)
     series = an.nav_series(pingzhong)
     history = ds.fund_holdings(code)
     latest = history[0] if history else None
-    meta = ds.universe_map().get(code) or {}
+    meta = (universe if universe is not None else ds.universe_map()).get(code) or {}
     return {
         "code": code,
         "name": meta.get("name") or pingzhong.get("name"),
@@ -1154,8 +1252,9 @@ def portfolio_payload(items: list[dict], span: str = "3y") -> dict:
 
     bundles = []
     warnings = []
+    universe = ds.universe_map()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = {code: pool.submit(_load_fund_bundle, code) for code in weights}
+        futures = {code: pool.submit(_load_fund_bundle, code, universe) for code in weights}
         for code, future in futures.items():
             try:
                 bundle = future.result()
@@ -1216,8 +1315,8 @@ def portfolio_payload(items: list[dict], span: str = "3y") -> dict:
 
     fund_rows = []
     for b in bundles:
-        m = an.metrics(an.slice_range(b["series"], span))
         ranged = an.slice_range(b["series"], span)
+        m = an.metrics(ranged)
         base = ranged[0][1] if ranged else 1
         curve = [
             [day, _num(value / base * 100, 2)]
@@ -1432,15 +1531,25 @@ def managers_payload(query: str = "", limit: int = 30, sort: str = "best") -> di
     return {"managers": rows, "total": len(managers)}
 
 
-def manager_payload(name: str, company: str | None = None) -> dict:
+def manager_payload(name: str, company: str | None = None, refresh: bool = False) -> dict:
     cache_key = f"payload:manager:v5:{name}:{company or ''}"
-    cached = _manager_payload_cache.get(cache_key)
-    if cached and time.time() - cached[0] < 1800:
-        return cached[1]
-    stored = store.cache_get(cache_key, 3600)
-    if stored:
-        _manager_payload_cache[cache_key] = (time.time(), stored)
-        return stored
+    if not refresh:
+        cached = _bounded_get(_manager_payload_cache, cache_key)
+        if cached and time.time() - cached[0] < 1800:
+            return cached[1]
+        stored = store.cache_get(cache_key, 3600)
+        if stored:
+            _bounded_put(_manager_payload_cache, cache_key, (time.time(), stored), 128)
+            return stored
+        if not store.OFFLINE:
+            stale = store.cache_get(cache_key)
+            if stale:
+                _bounded_put(_manager_payload_cache, cache_key, (time.time(), stale), 128)
+                _spawn_refresh(
+                    f"manager:{name}:{company or ''}",
+                    lambda: manager_payload(name, company, refresh=True),
+                )
+                return stale
 
     data = ds.manager_universe()
     matches = [
@@ -1655,6 +1764,13 @@ def manager_payload(name: str, company: str | None = None) -> dict:
                 ),
                 None,
             )
+    corr_matrix = corr.get("matrix") or []
+    corr_max = None
+    for i in range(len(corr_matrix)):
+        for j in range(i + 1, len(corr_matrix)):
+            value = corr_matrix[i][j]
+            if value is not None:
+                corr_max = value if corr_max is None else max(corr_max, value)
     payload = {
         "name": primary.get("name"),
         "company": primary.get("company"),
@@ -1666,7 +1782,7 @@ def manager_payload(name: str, company: str | None = None) -> dict:
         "matches": [{"name": m["name"], "company": m["company"], "aum": m.get("aum")} for m in matches],
         "funds": manager_rows,
         "combined": {"series": combined["points"], "metrics": combined["metrics"]},
-        "correlation": {**corr, "names": [name_by_code.get(c, c) for c in corr.get("codes") or []], "max": max([v for row in corr.get("matrix") or [] for v in row if v is not None and v < 1] or [None]) if corr.get("matrix") else None},
+        "correlation": {**corr, "names": [name_by_code.get(c, c) for c in corr.get("codes") or []], "max": corr_max},
         "overlap": {**overlap, "names": [name_by_code.get(c, c) for c in overlap.get("codes") or []], "pairs": pairs},
         "industry": industry,
         "cap": caps,
@@ -1680,14 +1796,14 @@ def manager_payload(name: str, company: str | None = None) -> dict:
         } if report_fund else None,
         "updated_at": _fmt_ts(time.time()),
     }
-    _manager_payload_cache[cache_key] = (time.time(), payload)
+    _bounded_put(_manager_payload_cache, cache_key, (time.time(), payload), 128)
     store.cache_set(cache_key, payload)
     return payload
 
 
 # ------------------------------------------------------------------ stocks ---
 
-def stocks_payload(quarter: str, params: dict) -> dict:
+def stocks_payload(quarter: str, params: dict, refresh: bool = False) -> dict:
     q = str(params.get("q") or "").strip().lower()
     industry_filter = str(params.get("industry") or "").strip()
     sort_key = str(params.get("sort") or "fund_count")
@@ -1699,13 +1815,25 @@ def stocks_payload(quarter: str, params: dict) -> dict:
     except (TypeError, ValueError) as exc:
         raise ValueError("limit 应为整数") from exc
     limit = min(max(limit, 20), 500)
-    cache_key = (
-        f"payload:stocks:v15:{quarter}:{limit}:{q}:{industry_filter}:"
-        f"{sort_key}:{order}"
-    )
-    cached = store.cache_get(cache_key, 1800)
-    if cached:
-        return cached
+    if len(q) > 60 or len(industry_filter) > 60:
+        raise ValueError("查询条件过长")
+    # 参数来自匿名请求：哈希化缓存键，避免任意输入污染 SQLite 键空间
+    query_digest = hashlib.blake2b(
+        f"{q}|{industry_filter}|{sort_key}|{order}".encode("utf-8"), digest_size=12
+    ).hexdigest()
+    cache_key = f"payload:stocks:v16:{quarter}:{limit}:{query_digest}"
+    if not refresh:
+        cached = store.cache_get(cache_key, 1800)
+        if cached:
+            return cached
+        if not store.OFFLINE and not q:
+            stale = store.cache_get(cache_key)
+            if stale:
+                _spawn_refresh(
+                    f"stocks:{cache_key}",
+                    lambda: stocks_payload(quarter, dict(params), refresh=True),
+                )
+                return stale
 
     rows = top10.quarter_rows(quarter)
     prev_q = ds.prev_quarter(quarter)
@@ -1823,15 +1951,26 @@ def stocks_payload(quarter: str, params: dict) -> dict:
         "industries": industry_list,
         "top10_available": bool(rows),
     }
-    store.cache_set(cache_key, payload)
+    # 关键词搜索属于高基数请求，不落库缓存，避免缓存表无限膨胀
+    if not q:
+        store.cache_set(cache_key, payload)
     return payload
 
 
-def stock_payload(code: str, quarter: str | None = None) -> dict:
+def stock_payload(code: str, quarter: str | None = None, refresh: bool = False) -> dict:
     cache_key = f"payload:stock:v10:{code}:{quarter or ''}"
-    cached = store.cache_get(cache_key, 1800)
-    if cached:
-        return cached
+    if not refresh:
+        cached = store.cache_get(cache_key, 1800)
+        if cached:
+            return cached
+        if not store.OFFLINE:
+            stale = store.cache_get(cache_key)
+            if stale:
+                _spawn_refresh(
+                    f"stock:{code}:{quarter or ''}",
+                    lambda: stock_payload(code, quarter, refresh=True),
+                )
+                return stale
     requested = quarter or ds.recent_quarters(1)[0]
     quarter_list = [q for q in sorted(ds.recent_quarters(12)) if q <= requested]
     available_top10 = set(top10.available_quarters(12))
@@ -1900,8 +2039,10 @@ def stock_payload(code: str, quarter: str | None = None) -> dict:
     }
     latest = next((r for r in rows if r["code"] == code), {})
     top_rows = sorted(rows, key=lambda x: x.get("fund_count") or 0, reverse=True)[:600]
-    quotes = ds.stock_quotes(list({code} | {r["code"] for r in top_rows}))
-    quote = quotes.get(code) or {}
+    # 同行候选先用本地缓存的行业筛选，再只刷新最终展示的 6 只行情，避免单次请求扇出 600 只
+    cached_quotes = ds.stock_quotes_cached([r["code"] for r in top_rows])
+    quotes = ds.stock_quotes([code])
+    quote = quotes.get(code) or cached_quotes.get(code) or {}
     industry = quote.get("industry")
     float_cap = (quote.get("float_cap") or 0) / 1e8
     if float_cap > 0:
@@ -1909,26 +2050,32 @@ def stock_payload(code: str, quarter: str | None = None) -> dict:
             item["crowding"] = _num((item.get("value") or 0) / float_cap * 100, 2)
     prev_q = ds.prev_quarter(latest_q)
     prev_map = {r["code"]: r for r in top10.quarter_rows(prev_q)}
+    peer_candidates = [
+        r
+        for r in top_rows
+        if industry
+        and r["code"] != code
+        and (cached_quotes.get(r["code"]) or {}).get("industry") == industry
+    ][:6]
+    if peer_candidates:
+        quotes.update(ds.stock_quotes([r["code"] for r in peer_candidates]))
     peers = []
-    for r in top_rows:
-        peer_quote = quotes.get(r["code"]) or {}
-        if industry and peer_quote.get("industry") == industry and r["code"] != code:
-            prev = prev_map.get(r["code"]) or {}
-            peers.append(
-                {
-                    "code": r["code"],
-                    "name": r["name"],
-                    "fund_count": r.get("fund_count"),
-                    "fund_count_qoq": _num(
-                        _pct_change(r.get("fund_count"), prev.get("fund_count")), 1
-                    ) if prev else None,
-                    "value": _num(r.get("hold_value"), 2),
-                    "pe": _num(peer_quote.get("pe"), 1),
-                    "pb": _num(peer_quote.get("pb"), 2),
-                }
-            )
-        if len(peers) >= 6:
-            break
+    for r in peer_candidates:
+        peer_quote = quotes.get(r["code"]) or cached_quotes.get(r["code"]) or {}
+        prev = prev_map.get(r["code"]) or {}
+        peers.append(
+            {
+                "code": r["code"],
+                "name": r["name"],
+                "fund_count": r.get("fund_count"),
+                "fund_count_qoq": _num(
+                    _pct_change(r.get("fund_count"), prev.get("fund_count")), 1
+                ) if prev else None,
+                "value": _num(r.get("hold_value"), 2),
+                "pe": _num(peer_quote.get("pe"), 1),
+                "pb": _num(peer_quote.get("pb"), 2),
+            }
+        )
     price_raw = an.slice_range(ds.stock_kline(code), "1y")
     price_risk = None
     if len(price_raw) >= 2:

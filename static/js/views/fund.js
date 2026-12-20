@@ -1,8 +1,8 @@
 import { api } from "../api.js";
-import { C, axisX, axisY, grad, lineChart, makeChart, palette, radarChart, stackedBarChart, tooltipStyle, treemapChart } from "../charts.js";
+import { C, UI_FONT, axisX, axisY, grad, lineChart, makeChart, palette, radarChart, stackedBarChart, tooltipStyle } from "../charts.js";
 import { addRecent, addToPortfolio } from "../store.js";
 import {
-  $, $$, debounce, escapeHtml, fmtDate, fmtNum, fmtPct, fmtYi, pageLoading, safeUrl, stars, toast, tone,
+  $, $$, debounce, escapeHtml, fmtDate, fmtNum, fmtPct, fmtPctHtml, fmtYi, fmtYiHtml, pageLoading, safeUrl, stars, toast, tone,
 } from "../utils.js";
 
 const ACTION_CLASS = { 新进: "action-new", 加仓: "action-add", 减仓: "action-cut", 清仓: "action-exit", 不变: "action-hold" };
@@ -18,7 +18,36 @@ function rangeCutoff(lastDate, span) {
   return d.toISOString().slice(0, 10);
 }
 
-function buildRange(nav, span) {
+/* 基准对齐：区间起点早于指数发布日时，以指数发布后首个交易日为基期，之前留空 */
+function alignBenchmark(rangeDates, benchmark) {
+  const values = (benchmark?.values || []).filter(
+    (item) => item && item[0] && Number.isFinite(Number(item[1]))
+  );
+  if (!rangeDates.length || !values.length) {
+    return { series: rangeDates.map(() => null), start: null };
+  }
+  const startDay = rangeDates[0];
+  let baseIdx = -1;
+  for (let index = 0; index < values.length; index += 1) {
+    if (String(values[index][0]) <= startDay) baseIdx = index;
+    else break;
+  }
+  const baseValue = Number(baseIdx >= 0 ? values[baseIdx][1] : values[0][1]);
+  const baseDay = baseIdx >= 0 ? startDay : String(values[0][0]);
+  let pointer = 0;
+  let last = null;
+  const series = rangeDates.map((day) => {
+    while (pointer < values.length && String(values[pointer][0]) <= day) {
+      last = Number(values[pointer][1]);
+      pointer += 1;
+    }
+    if (day < baseDay || last === null || !baseValue) return null;
+    return Number(((last / baseValue - 1) * 100).toFixed(2));
+  });
+  return { series, start: baseDay };
+}
+
+function buildRange(nav, span, benchmark) {
   const dates = nav.dates || [];
   const values = nav.values || [];
   if (!dates.length) return null;
@@ -37,22 +66,15 @@ function buildRange(nav, span) {
     peak = Math.max(peak, value);
     return Number(((value / peak - 1) * 100).toFixed(2));
   });
-
-  const benchmarkValues = nav.benchmark?.values || [];
-  const bmDates = benchmarkValues.map((item) => item[0]);
-  const bmMap = new Map(benchmarkValues);
-  let pointer = 0;
-  let lastBm = null;
-  let bmBase = null;
-  const benchmark = rangeDates.map((day) => {
-    while (pointer < bmDates.length && bmDates[pointer] <= day) {
-      lastBm = bmMap.get(bmDates[pointer]);
-      pointer += 1;
-    }
-    if (bmBase === null && lastBm !== null) bmBase = lastBm;
-    return lastBm !== null && bmBase ? Number(((lastBm / bmBase - 1) * 100).toFixed(2)) : null;
-  });
-  return { dates: rangeDates, returns, drawdown, benchmark, benchmarkName: nav.benchmark?.name || "沪深300" };
+  const aligned = alignBenchmark(rangeDates, benchmark);
+  return {
+    dates: rangeDates,
+    returns,
+    drawdown,
+    benchmark: aligned.series,
+    benchmarkName: benchmark?.name || "沪深300",
+    benchmarkStart: aligned.start,
+  };
 }
 
 function annualReturns(nav) {
@@ -124,13 +146,19 @@ function managerMarkers(history, dates) {
     .slice(-10);
 }
 
-function drawNavChart(el, nav, span, managerHistory) {
-  const data = buildRange(nav, span);
+function signedPct(value, digits = 2) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+  const num = Number(value);
+  return `${num > 0 ? "+" : ""}${num.toFixed(digits)}%`;
+}
+
+function drawNavChart(el, nav, span, managerHistory, benchmark) {
+  const data = buildRange(nav, span, benchmark);
   if (!data) {
     el.innerHTML = '<div class="chart-empty">暂无净值数据</div>';
     return;
   }
-  const hasBenchmark = data.benchmark.some((v) => v !== null);
+  const hasBenchmark = data.benchmark.some((v) => v !== null && v !== undefined);
   const markers = managerMarkers(managerHistory, data.dates);
   const denseMarkers = markers.length > 3 || (el.clientWidth < 700 && markers.length > 1);
   const markerLegend = document.getElementById("managerMarkerLegend");
@@ -139,44 +167,57 @@ function drawNavChart(el, nav, span, managerHistory) {
       ? `<span class="marker-legend-label">经理变更</span>${markers.map((marker) => `<span class="marker-legend-item"><i></i>${escapeHtml(marker.date.slice(0, 7))} ${escapeHtml(marker.label)}</span>`).join("")}`
       : "";
   }
-  const values = data.drawdown.filter((value) => value !== null && Number.isFinite(Number(value))).map(Number);
-  const axisMin = values.length ? Math.max(-100, Math.floor(Math.min(...values) * 1.18 / 5) * 5) : -10;
+  const ddValues = data.drawdown.filter((value) => value !== null && Number.isFinite(Number(value))).map(Number);
+  const minDrawdown = ddValues.length ? Math.min(...ddValues) : -10;
+  const axisMin = Math.max(-100, Math.floor((minDrawdown * 1.2) / 5) * 5) || -10;
+  const benchmarkColor = C.blue;
+  const tooltipRow = (color, name, value, toneColor) => `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:20px;line-height:1.85;min-width:170px">
+      <span style="display:inline-flex;align-items:center;gap:6px;color:${C.muted}"><i style="width:6px;height:6px;border-radius:50%;background:${color};display:inline-block"></i>${escapeHtml(name)}</span>
+      <b style="font-variant-numeric:tabular-nums;font-weight:600;color:${toneColor || C.text}">${value}</b>
+    </div>`;
   const option = {
-    animationDuration: 500,
+    animationDuration: 700,
+    animationEasing: "cubicOut",
     grid: [
-      { left: 12, right: 56, top: 34, height: "53%", containLabel: true },
-      { left: 12, right: 56, top: "74%", height: "19%", containLabel: true },
+      { left: 10, right: 16, top: 42, height: "55%", containLabel: true },
+      { left: 10, right: 16, top: "72%", height: "19%", containLabel: true },
     ],
     legend: {
       top: 0,
       left: 0,
+      itemWidth: 9,
+      itemHeight: 9,
+      itemGap: 18,
       icon: "roundRect",
-      itemWidth: 8,
-      itemHeight: 8,
       textStyle: { color: C.muted, fontSize: 11 },
+      inactiveColor: C.dim,
       data: ["累计收益", ...(hasBenchmark ? [data.benchmarkName] : []), "回撤"],
     },
     tooltip: {
       ...tooltipStyle,
       trigger: "axis",
-      axisPointer: { link: [{ xAxisIndex: "all" }], lineStyle: { color: C.crosshair, type: "dashed" } },
+      axisPointer: { type: "line", lineStyle: { color: C.crosshair, type: "dashed", width: 1 }, label: { show: false } },
       formatter: (params) => {
         if (!params.length) return "";
         const index = params[0].dataIndex;
-        let html = `<div style="color:${C.muted};font-size:11px;margin-bottom:4px">${data.dates[index]}</div>`;
-        params.forEach((p) => {
-          if (p.value === null || p.value === undefined) return;
-          if (p.seriesName === "回撤") {
-            html += `<div style="margin-top:3px">回撤 <b style="color:${C.up}">${Number(p.value).toFixed(2)}%</b></div>`;
-          } else {
-            const value = Number(p.value);
-            html += `<div>${p.seriesName} <b style="color:${value >= 0 ? C.up : C.down}">${value >= 0 ? "+" : ""}${value.toFixed(2)}%</b></div>`;
-          }
-        });
+        const fund = data.returns[index];
+        const bench = data.benchmark[index];
+        const dd = data.drawdown[index];
+        let html = `<div style="color:${C.muted};font-size:11px;margin-bottom:5px;letter-spacing:.02em">${data.dates[index]}</div>`;
+        if (fund !== null && fund !== undefined) html += tooltipRow(C.accent, "累计收益", signedPct(fund), fund >= 0 ? C.up : C.down);
+        if (hasBenchmark && bench !== null && bench !== undefined) {
+          html += tooltipRow(benchmarkColor, data.benchmarkName, signedPct(bench), bench >= 0 ? C.up : C.down);
+        }
+        if (fund !== null && fund !== undefined && bench !== null && bench !== undefined) {
+          const excess = fund - bench;
+          html += tooltipRow(C.gold, "相对基准", signedPct(excess), excess >= 0 ? C.up : C.down);
+        }
+        if (dd !== null && dd !== undefined) html += tooltipRow(C.up, "回撤", `${Number(dd).toFixed(2)}%`, C.up);
         return html;
       },
     },
-    axisPointer: { link: [{ xAxisIndex: "all" }] },
+    axisPointer: { link: [{ xAxisIndex: "all" }], label: { show: false } },
     xAxis: [
       {
         type: "category",
@@ -193,13 +234,16 @@ function drawNavChart(el, nav, span, managerHistory) {
         boundaryGap: false,
         axisLine: { lineStyle: { color: C.grid } },
         axisTick: { show: false },
-        axisLabel: { color: C.dim, fontSize: 11, hideOverlap: true },
+        axisLabel: { color: C.dim, fontSize: 11, hideOverlap: true, margin: 12 },
       },
     ],
     yAxis: [
       {
         type: "value",
         scale: true,
+        splitNumber: 4,
+        axisLine: { show: false },
+        axisTick: { show: false },
         axisLabel: { color: C.dim, fontSize: 11, formatter: "{value}%" },
         splitLine: { lineStyle: { color: C.grid, type: "dashed" } },
       },
@@ -208,7 +252,9 @@ function drawNavChart(el, nav, span, managerHistory) {
         gridIndex: 1,
         max: 0,
         min: axisMin,
-        splitNumber: 2,
+        interval: Math.abs(axisMin) / 2,
+        axisLine: { show: false },
+        axisTick: { show: false },
         axisLabel: { color: C.dim, fontSize: 11, formatter: "{value}%" },
         splitLine: { show: false },
       },
@@ -219,25 +265,28 @@ function drawNavChart(el, nav, span, managerHistory) {
         type: "line",
         data: data.returns,
         showSymbol: false,
-        smooth: true,
-        lineStyle: { color: C.accent, width: 1.9 },
-        itemStyle: { color: C.accent },
-        areaStyle: { color: grad(C.accentArea, C.accentFade0) },
-        z: 3,
+        symbol: "circle",
+        symbolSize: 6,
+        smooth: 0.32,
+        lineStyle: { color: C.accent, width: 2.2, shadowColor: C.accentArea, shadowBlur: 12, shadowOffsetY: 5 },
+        itemStyle: { color: C.accent, borderColor: C.panel, borderWidth: 1.5 },
+        areaStyle: { color: grad(C.accentArea, C.accentFade0), opacity: 0.9 },
+        emphasis: { focus: "series", scale: 1.6 },
+        z: 4,
         markLine: markers.length ? {
           silent: true,
           symbol: "none",
           animation: false,
-          lineStyle: { color: C.gold, type: "dashed", width: 1, opacity: 0.65 },
+          lineStyle: { color: C.gold, type: "dashed", width: 1, opacity: 0.5 },
           label: {
             show: !denseMarkers,
             position: "insideEndTop",
             rotate: 0,
             color: C.gold,
-            fontSize: 11,
+            fontSize: 10,
             backgroundColor: C.panel,
-            padding: [2, 4],
-            borderRadius: 3,
+            padding: [3, 6],
+            borderRadius: 6,
             formatter: (params) => params.name,
           },
           data: markers.map((marker) => ({
@@ -253,10 +302,22 @@ function drawNavChart(el, nav, span, managerHistory) {
             type: "line",
             data: data.benchmark,
             showSymbol: false,
-            smooth: true,
-            lineStyle: { color: C.gold, width: 1.2, type: "dashed" },
-            itemStyle: { color: C.gold },
-            z: 2,
+            symbol: "circle",
+            symbolSize: 5,
+            smooth: 0.32,
+            connectNulls: false,
+            lineStyle: { color: benchmarkColor, width: 1.4, type: "dashed", opacity: 0.92 },
+            itemStyle: { color: benchmarkColor, borderColor: C.panel, borderWidth: 1.5 },
+            emphasis: { focus: "series", scale: 1.6 },
+            z: 3,
+            markLine: {
+              silent: true,
+              symbol: "none",
+              animation: false,
+              label: { show: false },
+              lineStyle: { color: C.markLine, type: "solid", width: 1 },
+              data: [{ yAxis: 0 }],
+            },
           }]
         : []),
       {
@@ -266,10 +327,23 @@ function drawNavChart(el, nav, span, managerHistory) {
         yAxisIndex: 1,
         data: data.drawdown,
         showSymbol: false,
-        smooth: false,
-        lineStyle: { color: "rgba(242,85,106,.75)", width: 1.2 },
-        areaStyle: { color: "rgba(242,85,106,.16)" },
-        z: 1,
+        symbol: "circle",
+        symbolSize: 5,
+        smooth: 0.18,
+        lineStyle: { color: C.up, width: 1.2, opacity: 0.78 },
+        itemStyle: { color: C.up },
+        areaStyle: { color: grad(C.upArea, C.upFade0), opacity: 0.85 },
+        emphasis: { focus: "series" },
+        z: 2,
+      },
+    ],
+    graphic: [
+      {
+        type: "text",
+        left: 8,
+        top: "66%",
+        silent: true,
+        style: { text: "回撤区间", fill: C.dim, fontSize: 11, fontFamily: UI_FONT },
       },
     ],
   };
@@ -282,6 +356,11 @@ function holdingsTable(data) {
     return `<div class="empty">该基金最新报告期没有直接股票持仓（可能为债券 / 货币 / ETF 联接基金，或尚未披露）。</div>`;
   }
   const maxWeight = Math.max(...stocks.map((s) => s.weight || 0), 1);
+  const deltaText = (value) => {
+    if (value === null || value === undefined) return "—";
+    const num = Number(value);
+    return `${num > 0 ? "+" : ""}${num.toFixed(2)} 个百分点`;
+  };
   return `<div class="data-table-wrap">
     <table class="data-table">
       <thead><tr>
@@ -301,7 +380,12 @@ function holdingsTable(data) {
             </td>
             <td class="num">${stock.value_wan ? fmtYi(stock.value_wan / 1e4, 2) : "—"}</td>
             <td class="num ${stock.pe ? "" : "dim"}">${stock.pe ? Number(stock.pe).toFixed(1) : "—"}</td>
-            <td><span class="${ACTION_CLASS[stock.action] || "action-hold"}">${stock.action || "—"}</span></td>
+            <td>
+              <div class="hold-change">
+                <span class="${ACTION_CLASS[stock.action] || "action-hold"}">${stock.action || "—"}</span>
+                <span class="hold-delta ${tone(stock.weight_delta)}" title="较上季占净值变化">${deltaText(stock.weight_delta)}</span>
+              </div>
+            </td>
           </tr>`).join("")}
       </tbody>
     </table>
@@ -321,7 +405,7 @@ function changeTable(change) {
             <td><span class="${ACTION_CLASS[item.action] || "action-hold"}">${item.action}</span></td>
             <td class="num">${item.weight_now !== null && item.weight_now !== undefined ? `${Number(item.weight_now).toFixed(2)}%` : "—"}</td>
             <td class="num">${item.weight_prev !== null && item.weight_prev !== undefined ? `${Number(item.weight_prev).toFixed(2)}%` : "—"}</td>
-            <td class="num ${tone(item.weight_delta)}">${item.weight_delta === null ? "—" : `${item.weight_delta > 0 ? "+" : ""}${Number(item.weight_delta).toFixed(2)}pp`}</td>
+            <td class="num ${tone(item.weight_delta)}">${item.weight_delta === null ? "—" : `${item.weight_delta > 0 ? "+" : ""}${Number(item.weight_delta).toFixed(2)} 个百分点`}</td>
             <td class="num ${tone(item.shares_delta_pct)}">${item.shares_delta_pct === null ? "—" : fmtPct(item.shares_delta_pct)}</td>
             <td class="num">${item.value_wan ? fmtYi(item.value_wan / 1e4, 2) : "—"}</td>
           </tr>`).join("")}
@@ -353,9 +437,9 @@ function metricsTable(metrics, achievement) {
   ${achievement?.length ? `<div class="note mt-8">近1年同类排名：${escapeHtml(achievement.join(" · "))}</div>` : ""}`;
 }
 
-function ppText(value) {
+function deltaChipText(value) {
   if (value === null || value === undefined) return '<span class="dim">—</span>';
-  return `<span class="delta-chip ${tone(value)}">${value > 0 ? "+" : ""}${Number(value).toFixed(2)}pp</span>`;
+  return `<span class="delta-chip ${tone(value)}">${value > 0 ? "+" : ""}${Number(value).toFixed(2)} 个百分点</span>`;
 }
 
 function holderCardHtml(data) {
@@ -372,7 +456,7 @@ function holderCardHtml(data) {
   const gap = market.gap;
   const gapText = gap === null || gap === undefined
     ? "—"
-    : `${gap >= 0 ? "高于" : "低于"}全市场 ${Math.abs(gap).toFixed(2)}pp`;
+    : `${gap >= 0 ? "高于" : "低于"}全市场 ${Math.abs(gap).toFixed(2)} 个百分点`;
   return `<div class="card span-12" id="fund-holders">
     <div class="card-head">
       <div>
@@ -389,17 +473,17 @@ function holderCardHtml(data) {
         <div class="holder-side">
           <div class="holder-metric">
             <span class="holder-metric-label">机构持有比例</span>
-            <div class="holder-metric-row"><strong>${latest.institution ?? "—"}%</strong>${ppText(changes.institution)}</div>
+            <div class="holder-metric-row"><strong>${latest.institution === null || latest.institution === undefined ? "—" : `${latest.institution}<span class="unit">%</span>`}</strong>${deltaChipText(changes.institution)}</div>
             <div class="holder-metric-bar"><i style="width:${Math.min(100, latest.institution || 0)}%"></i></div>
           </div>
           <div class="holder-metric">
             <span class="holder-metric-label">个人持有比例</span>
-            <div class="holder-metric-row"><strong>${latest.individual ?? "—"}%</strong>${ppText(changes.individual)}</div>
+            <div class="holder-metric-row"><strong>${latest.individual === null || latest.individual === undefined ? "—" : `${latest.individual}<span class="unit">%</span>`}</strong>${deltaChipText(changes.individual)}</div>
             <div class="holder-metric-bar individual"><i style="width:${Math.min(100, latest.individual || 0)}%"></i></div>
           </div>
           <div class="holder-metric">
             <span class="holder-metric-label">内部持有比例</span>
-            <div class="holder-metric-row"><strong class="gold-text">${latest.internal ?? "—"}%</strong>${ppText(changes.internal)}</div>
+            <div class="holder-metric-row"><strong class="gold-text">${latest.internal === null || latest.internal === undefined ? "—" : `${latest.internal}<span class="unit">%</span>`}</strong>${deltaChipText(changes.internal)}</div>
             <div class="holder-metric-bar internal"><i style="width:${Math.min(100, (latest.internal || 0) * 8)}%"></i></div>
           </div>
           <div class="holder-market-note">
@@ -420,11 +504,6 @@ function holderCardHtml(data) {
         <div class="flex-between"><div class="tiny dim holder-chart-label">份额申赎</div><span class="tiny dim">最近 8 个季度 · 亿份</span></div>
         <div id="holderFlowChart" class="chart" style="height:190px"></div>
       </div>` : ""}
-      <div class="insights mt-16">${(h.signals || []).map((item) => `
-        <div class="insight ${item.level}">
-          <span class="insight-dot"></span>
-          <div><div class="insight-title">${escapeHtml(item.title)}</div><div class="insight-text">${escapeHtml(item.text)}</div></div>
-        </div>`).join("")}</div>
       <div class="card-note">${escapeHtml(h.caveat || "")} 个人持有比例 = 100% - 机构 - 内部；份额申赎为报告期汇总，持有人比例为半年披露，二者时间口径可能不完全一致。</div>
     </div>
   </div>`;
@@ -445,7 +524,7 @@ function managerTenuresHtml(tenures) {
     ${tenures.slice(0, 4).map((item) => `<div class="tenure-row">
       <div class="tenure-main"><strong>${escapeHtml(item.manager)}${item.current ? ' <span class="badge badge-teal">现任</span>' : ""}</strong><span>${item.start.slice(2)}–${item.end ? item.end.slice(2) : "至今"} · ${tenureLength(item.months)}</span></div>
       <div class="tenure-nums"><strong class="${tone(item.return)}">${fmtPct(item.return)}</strong><span class="${tone(item.annualized)}">年化 ${item.annualized === null ? "—" : fmtPct(item.annualized)}</span></div>
-      <div class="tenure-excess"><strong class="${tone(item.excess)}">${item.excess === null ? "—" : `${item.excess > 0 ? "+" : ""}${Number(item.excess).toFixed(2)}pp`}</strong><span>${item.benchmark_return === null ? "基准未覆盖" : `沪深300 ${fmtPct(item.benchmark_return)}`}</span></div>
+      <div class="tenure-excess"><strong class="${tone(item.excess)}">${item.excess === null ? "—" : `${item.excess > 0 ? "+" : ""}${Number(item.excess).toFixed(2)} 个百分点`}</strong><span>${item.benchmark_return === null ? "基准未覆盖" : `沪深300 ${fmtPct(item.benchmark_return)}`}</span></div>
     </div>`).join("")}
     <div class="note">超额 = 任期基金收益 - 同期沪深300；年化为几何年化，按任职起始日切分。胜率仅统计基准数据可覆盖的任期。</div>
   </div>`;
@@ -502,14 +581,14 @@ async function loadFundReport(code, data, reportType = "latest") {
             <div class="note">${escapeHtml(report.title || "")}</div>
             <a class="btn btn-sm" href="${safeUrl(report.source)}" target="_blank" rel="noreferrer">查看公告原文</a>
           </div>
-          ${blocks.map(([title, text]) => `<details class="report-block" open><summary>${escapeHtml(title)}</summary><div class="report-body">${reportParagraphs(text)}</div></details>`).join("")}
+          ${blocks.map(([title, text]) => `<div class="report-block"><div class="report-title">${escapeHtml(title)}</div><div class="report-body">${reportParagraphs(text)}</div></div>`).join("")}
           <div class="note">以上为定期报告原文摘录，不代表本看板观点。</div>
         </div>
         <div class="report-side">
           <div class="stat"><div class="stat-label">报告类型</div><div class="stat-value">${escapeHtml(report.kind || "—")} · ${escapeHtml(report.date || "—")}</div></div>
-          <div class="stat"><div class="stat-label">前十大占净值</div><div class="stat-value">${data.holdings.latest?.top10_weight ?? "—"}%</div></div>
-          <div class="stat"><div class="stat-label">规模环比</div><div class="stat-value ${tone(data.scale.mom)}">${fmtPct(data.scale.mom)}</div></div>
-          <div class="stat"><div class="stat-label">机构 / 内部</div><div class="stat-value">${holder.institution ?? "—"}% / ${holder.internal ?? "—"}%</div></div>
+          <div class="stat"><div class="stat-label">前十大占净值</div><div class="stat-value">${data.holdings.latest?.top10_weight === null || data.holdings.latest?.top10_weight === undefined ? "—" : `${data.holdings.latest.top10_weight}<span class="unit">%</span>`}</div></div>
+          <div class="stat"><div class="stat-label">规模环比</div><div class="stat-value ${tone(data.scale.mom)}">${fmtPctHtml(data.scale.mom)}</div></div>
+          <div class="stat"><div class="stat-label">机构 / 内部</div><div class="stat-value">${holder.institution ?? "—"}<span class="unit">%</span> / ${holder.internal ?? "—"}<span class="unit">%</span></div></div>
           <div class="note">季报正文由基金管理人撰写；数据侧写来自本看板的持仓、规模与持有人计算。</div>
         </div>
       </div>`;
@@ -600,15 +679,6 @@ function headerHtml(data) {
     </div>`;
 }
 
-function insightsHtml(insights) {
-  if (!insights?.length) return '<div class="empty">暂无诊断结论</div>';
-  return `<div class="insights">${insights.map((item) => `
-    <div class="insight ${item.level}">
-      <span class="insight-dot"></span>
-      <div><div class="insight-title">${escapeHtml(item.title)}</div><div class="insight-text">${escapeHtml(item.text)}</div></div>
-    </div>`).join("")}</div>`;
-}
-
 export async function render(el, params) {
   const pathMatch = location.hash.replace(/^#/, "").split("?")[0].match(/^\/fund\/([^/]+)\/?$/);
   const code = String(pathMatch?.[1] || params.code || "").slice(0, 12);
@@ -631,7 +701,6 @@ export async function render(el, params) {
   const meta = data.meta;
   const m1 = data.metrics["1y"];
   const latestStocks = data.holdings.latest?.stocks || [];
-  const industryMap = new Map((data.holdings.industry || []).map((item, index) => [item.name, palette[index % palette.length]]));
   const achievements = [];
   const rank1y = (data.achievement || []).find((row) => String(row.period).includes("近1年") || String(row.period).includes("近一年"));
   const rank3y = (data.achievement || []).find((row) => String(row.period).includes("近3年") || String(row.period).includes("近三年"));
@@ -646,6 +715,10 @@ export async function render(el, params) {
   const bestTenure = scoredTenures.length
     ? scoredTenures.reduce((best, item) => (item.excess > best.excess ? item : best))
     : null;
+  const benchmarks = data.benchmarks?.length ? data.benchmarks : [{ id: "hs300", name: "沪深300" }];
+  const benchmarkStoreKey = "fundscope.benchmark";
+  let benchmarkId = sessionStorage.getItem(benchmarkStoreKey) || "hs300";
+  if (!benchmarks.some((item) => item.id === benchmarkId)) benchmarkId = benchmarks[0].id;
 
   el.innerHTML = `
     ${headerHtml(data)}
@@ -658,17 +731,17 @@ export async function render(el, params) {
       </div>
       <div class="kpi-card">
         <div class="kpi-label">近1年收益</div>
-        <div class="kpi-value ${tone(data.periods["1y"])}">${fmtPct(data.periods["1y"])}</div>
+        <div class="kpi-value ${tone(data.periods["1y"])}">${fmtPctHtml(data.periods["1y"])}</div>
         <div class="kpi-sub">近3年年化 ${fmtPct(data.metrics["3y"].annual_return)} · 今年以来 ${fmtPct(data.periods.ytd)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">近1年最大回撤</div>
-        <div class="kpi-value down">${fmtPct(m1.max_drawdown)}</div>
+        <div class="kpi-value down">${fmtPctHtml(m1.max_drawdown)}</div>
         <div class="kpi-sub">夏普 ${m1.sharpe ?? "—"} · 年化波动 ${fmtPct(m1.volatility, 1, false)}</div>
       </div>
       <div class="kpi-card gold">
         <div class="kpi-label">最新规模 <span class="badge badge-dim">${fmtDate(meta.scale_date)}</span></div>
-        <div class="kpi-value">${meta.scale !== null && meta.scale !== undefined ? fmtYi(meta.scale) : "—"}</div>
+        <div class="kpi-value">${meta.scale !== null && meta.scale !== undefined ? fmtYiHtml(meta.scale) : "—"}</div>
         <div class="kpi-sub">规模环比 ${data.scale.mom === null || data.scale.mom === undefined ? "—" : fmtPct(data.scale.mom)} · 前十大占净值 ${data.holdings.latest?.top10_weight ?? "—"}%</div>
       </div>
     </div>
@@ -686,25 +759,28 @@ export async function render(el, params) {
         <div class="card-head">
           <div>
             <h3 class="card-title">收益与回撤</h3>
-            <p class="card-sub">区间累计收益率 · 起点 0% · 基准沪深300 · 下方为回撤区间</p>
+            <p class="card-sub">区间累计收益率 · 起点 0% · 基准 <span id="navBenchmarkName">${escapeHtml(data.nav.benchmark?.name || "沪深300")}</span></p>
           </div>
-          <div class="range-tabs" id="rangeTabs">
-            <button class="range-tab" data-range="1y">近1年</button>
-            <button class="range-tab active" data-range="3y">近3年</button>
-            <button class="range-tab" data-range="5y">近5年</button>
-            <button class="range-tab" data-range="all">成立以来</button>
+          <div class="chart-controls">
+            <div class="range-tabs" id="rangeTabs">
+              <button class="range-tab" data-range="1y">近1年</button>
+              <button class="range-tab active" data-range="3y">近3年</button>
+              <button class="range-tab" data-range="5y">近5年</button>
+              <button class="range-tab" data-range="all">成立以来</button>
+            </div>
+            <label class="benchmark-select">
+              <span class="benchmark-label">基准</span>
+              <select class="select" id="benchmarkSelect" aria-label="选择基准指数">
+                ${benchmarks.map((item) => `<option value="${escapeHtml(item.id)}" ${item.id === benchmarkId ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}
+              </select>
+            </label>
           </div>
         </div>
         <div class="card-body">
           <div id="navChart" class="chart" style="height:560px"></div>
           <div id="managerMarkerLegend" class="manager-marker-legend"></div>
-          <div class="card-note">区间起点收益率为 0%；回撤轴按区间实际最大回撤自适应。虚线为基金经理变更（上任 / 现任）。夏普比率按 1.5% 无风险利率、日频收益计算。</div>
+          <div class="card-note">区间起点收益率为 0%；若区间早于基准指数发布日，基准曲线自指数首个交易日起显示。回撤轴按区间实际最大回撤自适应；虚线为基金经理变更（上任 / 现任）。夏普比率按 1.5% 无风险利率、日频收益计算。</div>
         </div>
-      </div>
-
-      <div class="card span-4">
-        <div class="card-head"><div><h3 class="card-title">诊断要点</h3><p class="card-sub">基于持仓、规模、风险与同类排名</p></div></div>
-        <div class="card-body">${insightsHtml(data.insights)}</div>
       </div>
 
       <div class="span-4 fund-side">
@@ -718,7 +794,7 @@ export async function render(el, params) {
         </div>
       </div>
 
-      <div class="card span-8" id="fund-manager">
+      <div class="card span-12" id="fund-manager">
         <div class="card-head">
           <div><h3 class="card-title">基金经理</h3><p class="card-sub">${escapeHtml(data.managers.map((m) => m.name).join(" / ") || "—")} · 历任 ${tenures.length || "—"} 位</p></div>
           <div class="card-actions"><a class="btn btn-sm" href="#/managers?name=${encodeURIComponent(data.managers[0]?.name || "")}">经理档案</a></div>
@@ -736,7 +812,7 @@ export async function render(el, params) {
             <div class="manager-facts">
               <div class="manager-fact"><span>现任任期</span><strong>${currentTenure ? tenureLength(currentTenure.months) : "—"}</strong></div>
               <div class="manager-fact"><span>任期超额胜率</span><strong>${tenureHitRate === null ? "—" : `${tenureHitRate}%`}</strong></div>
-              <div class="manager-fact"><span>最佳任期超额</span><strong class="${tone(bestTenure?.excess)}">${bestTenure ? `${bestTenure.excess > 0 ? "+" : ""}${Number(bestTenure.excess).toFixed(1)}pp` : "—"}</strong></div>
+              <div class="manager-fact"><span>最佳任期超额</span><strong class="${tone(bestTenure?.excess)}">${bestTenure ? `${bestTenure.excess > 0 ? "+" : ""}${Number(bestTenure.excess).toFixed(1)} 个百分点` : "—"}</strong></div>
             </div>
           </div>
           <div class="manager-split">
@@ -770,36 +846,12 @@ export async function render(el, params) {
         <div class="card-head">
           <div>
             <h3 class="card-title">前十大重仓 <span class="badge badge-teal">${data.holdings.latest?.quarter || "—"}</span></h3>
-            <p class="card-sub">报告期 ${fmtDate(data.holdings.latest?.date)} · 前十大合计占净值 ${data.holdings.latest?.top10_weight ?? "—"}% · 较上期留存度 ${data.holdings.change.retention ?? "—"}%</p>
+            <p class="card-sub">报告期 ${fmtDate(data.holdings.latest?.date)} · 前十大合计占净值 ${data.holdings.latest?.top10_weight ?? "—"}%</p>
           </div>
           <div class="card-actions"><span class="inline-note">行业为申万二级</span></div>
         </div>
         <div class="card-body">
-          <div class="holdings-layout">
-            <div>
-              ${holdingsTable(data)}
-              <div class="two-col mt-16">
-                <div>
-                  <div class="tiny dim" style="letter-spacing:.1em;margin-bottom:6px">市值风格（前十大）</div>
-                  <div class="legend-list">
-                    ${(data.holdings.cap || []).map((item) => `<div class="legend-row"><span class="legend-name">${escapeHtml(item.name)}</span><span class="legend-val">${item.share.toFixed(1)}%</span></div>`).join("") || '<div class="dim small">暂无数据</div>'}
-                  </div>
-                </div>
-                <div>
-                  <div class="tiny dim" style="letter-spacing:.1em;margin-bottom:6px">换仓摘要</div>
-                  <div class="legend-list">
-                    <div class="legend-row"><span class="legend-name">新进 / 清仓</span><span class="legend-val">${data.holdings.change.new_count} / ${data.holdings.change.exit_count}</span></div>
-                    <div class="legend-row"><span class="legend-name">重仓股留存度</span><span class="legend-val">${data.holdings.change.retention ?? "—"}%</span></div>
-                    <div class="legend-row"><span class="legend-name">留存权重占比</span><span class="legend-val">${data.holdings.change.retained_weight_share ?? "—"}%</span></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div>
-              <div id="holdingsTreemap" class="treemap"></div>
-              <div class="note">面积代表占净值比例，颜色代表行业。仅覆盖前十大重仓股，不代表全部持仓。</div>
-            </div>
-          </div>
+          ${holdingsTable(data)}
         </div>
       </div>
 
@@ -812,7 +864,7 @@ export async function render(el, params) {
               <span class="legend-dot" style="background:${palette[index % palette.length]}"></span>
               <span class="legend-name">${escapeHtml(item.name)}</span>
               <span class="legend-val">${item.share.toFixed(1)}%</span>
-              <span class="legend-delta ${item.delta > 0 ? "up" : item.delta < 0 ? "down" : "dim"}">${item.delta === null ? "" : `${item.delta > 0 ? "+" : ""}${item.delta.toFixed(1)}pp`}</span>
+              <span class="legend-delta ${item.delta > 0 ? "up" : item.delta < 0 ? "down" : "dim"}">${item.delta === null ? "" : `${item.delta > 0 ? "+" : ""}${item.delta.toFixed(1)} 个百分点`}</span>
             </div>`).join("") || '<div class="dim small">暂无数据</div>'}
           </div>
         </div>
@@ -853,8 +905,19 @@ export async function render(el, params) {
 
   const rangeKey = `fundscope.range.${code}`;
   let range = sessionStorage.getItem(rangeKey) || "3y";
+  const benchmarkCache = new Map();
+  if (data.nav.benchmark) {
+    benchmarkCache.set(data.nav.benchmark.id || "hs300", {
+      id: data.nav.benchmark.id || "hs300",
+      name: data.nav.benchmark.name || "沪深300",
+      values: data.nav.benchmark.values || [],
+    });
+  }
+  let benchmarkSeries = benchmarkCache.get(benchmarkId) || benchmarkCache.get("hs300") || null;
   const drawRange = () => {
-    drawNavChart($("#navChart"), data.nav, range, data.manager_history);
+    drawNavChart($("#navChart"), data.nav, range, data.manager_history, benchmarkSeries);
+    const nameNode = $("#navBenchmarkName");
+    if (nameNode) nameNode.textContent = benchmarkSeries?.name || "沪深300";
   };
   $$("#rangeTabs [data-range]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.range === range);
@@ -865,13 +928,49 @@ export async function render(el, params) {
       drawRange();
     });
   });
+  const benchmarkSelect = $("#benchmarkSelect");
+  const loadBenchmark = async (id) => {
+    if (benchmarkCache.has(id)) return benchmarkCache.get(id);
+    const series = await api.benchmark(id);
+    benchmarkCache.set(id, series);
+    return series;
+  };
+  if (benchmarkSelect) {
+    benchmarkSelect.value = benchmarkId;
+    benchmarkSelect.addEventListener("change", async (event) => {
+      const id = event.target.value;
+      const previous = benchmarkId;
+      benchmarkId = id;
+      sessionStorage.setItem(benchmarkStoreKey, id);
+      const picker = benchmarkSelect.closest(".picker");
+      picker?.classList.add("is-loading");
+      try {
+        const series = await loadBenchmark(id);
+        if (!el.isConnected || benchmarkId !== id) return;
+        benchmarkSeries = series;
+        drawRange();
+      } catch (error) {
+        benchmarkId = previous;
+        benchmarkSelect.value = previous;
+        sessionStorage.setItem(benchmarkStoreKey, previous);
+        toast(error.message || "基准行情加载失败", "error");
+      } finally {
+        picker?.classList.remove("is-loading");
+      }
+    });
+  }
   drawRange();
+  if (benchmarkSeries?.id !== benchmarkId) {
+    loadBenchmark(benchmarkId)
+      .then((series) => {
+        if (!el.isConnected || benchmarkId !== series.id) return;
+        benchmarkSeries = series;
+        drawRange();
+      })
+      .catch(() => {});
+  }
 
   if (latestStocks.length) {
-    treemapChart($("#holdingsTreemap"), {
-      data: latestStocks.map((stock) => ({ name: stock.name, value: stock.weight, code: stock.code, color: industryMap.get(stock.industry) || C.dim })),
-      onClick: (stockCode) => { location.hash = `#/stocks?code=${stockCode}&quarter=${data.holdings.latest.quarter}`; },
-    });
     const industryColors = new Map((data.holdings.industry || []).map((item, index) => [item.name, palette[index % palette.length]]));
     const displayIndustries = [...data.holdings.industry].reverse();
     makeChart($("#holdingIndustryChart"), {
@@ -891,7 +990,6 @@ export async function render(el, params) {
       }],
     });
   } else {
-    $("#holdingsTreemap").innerHTML = '<div class="chart-empty">暂无股票持仓</div>';
     $("#holdingIndustryChart").innerHTML = '<div class="chart-empty">暂无股票持仓行业数据</div>';
   }
 
@@ -989,7 +1087,7 @@ export async function render(el, params) {
     $("#managerRadar").style.display = "none";
   }
 
-  $$(".holdings-layout tr[data-stock], .data-table tr[data-stock]").forEach((row) => {
+  $$(".data-table tr[data-stock]").forEach((row) => {
     row.addEventListener("click", () => {
       location.hash = `#/stocks?code=${row.dataset.stock}&quarter=${data.holdings.latest?.quarter || ""}`;
     });

@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import "./picker.js";
 import { disposeCharts, resizeCharts } from "./charts.js";
 import { addRecent, getLastQuarter, setLastQuarter } from "./store.js";
 import { $, $$, debounce, escapeHtml, parseHashQuery, svgIcon } from "./utils.js";
@@ -27,6 +28,122 @@ const routes = [
 ];
 
 let renderToken = 0;
+let revealObserver = null;
+let scrollTicking = false;
+
+const prefersReduced = () =>
+  Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+function cleanupReveal() {
+  if (revealObserver) {
+    revealObserver.disconnect();
+    revealObserver = null;
+  }
+}
+
+/* 滚动入场：IntersectionObserver 触发，透明度 0→1 + 上移 24px + 模糊 8px→0，逐层 stagger 65ms */
+function observeReveal(root) {
+  const targets = Array.from(
+    root.querySelectorAll(".card, .kpi-card, .page-head, .callout")
+  ).filter((el) => !el.closest(".modal-card") && !el.classList.contains("reveal"));
+  if (!targets.length) return;
+  if (prefersReduced()) {
+    targets.forEach((el) => el.classList.add("reveal", "is-revealed"));
+    return;
+  }
+  targets.forEach((el) => {
+    const siblings = el.parentElement
+      ? Array.from(el.parentElement.children).filter((child) => targets.includes(child))
+      : [el];
+    const order = Math.max(0, siblings.indexOf(el));
+    el.classList.add("reveal");
+    el.style.setProperty("--reveal-delay", `${Math.min(order, 6) * 65}ms`);
+  });
+  if (!revealObserver) {
+    revealObserver = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          entry.target.classList.add("is-revealed");
+          revealObserver?.unobserve(entry.target);
+        });
+      },
+      { rootMargin: "0px 0px -8% 0px", threshold: 0.01 }
+    );
+  }
+  targets.forEach((el) => revealObserver.observe(el));
+}
+
+/* KPI 数字 count-up：easeOutExpo，1200ms，保留原千分位/小数/后缀格式 */
+function animateCounter(el) {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const node = walker.nextNode();
+  if (!node) return;
+  const raw = node.nodeValue || "";
+  const match = raw.match(/^(\s*[+-]?)(\d[\d,]*(?:\.\d+)?)(\s*[^\d\s]*.*)$/s);
+  if (!match) return;
+  const [, prefix, numStr, suffix] = match;
+  const target = Number(numStr.replace(/,/g, ""));
+  if (!Number.isFinite(target) || target === 0) return;
+  const decimals = (numStr.split(".")[1] || "").length;
+  const useComma = numStr.includes(",");
+  const format = (value) => {
+    const fixed = decimals ? value.toFixed(decimals) : String(Math.round(value));
+    return useComma
+      ? Number(fixed).toLocaleString("en-US", {
+          minimumFractionDigits: decimals,
+          maximumFractionDigits: decimals,
+        })
+      : fixed;
+  };
+  const started = performance.now();
+  const duration = 1200;
+  const tick = (now) => {
+    if (!node.isConnected) return;
+    const progress = Math.min((now - started) / duration, 1);
+    const eased = progress === 1 ? 1 : 1 - Math.pow(2, -10 * progress);
+    node.nodeValue = `${prefix}${format(target * eased)}${suffix}`;
+    if (progress < 1) requestAnimationFrame(tick);
+  };
+  node.nodeValue = `${prefix}${format(0)}${suffix}`;
+  requestAnimationFrame(tick);
+}
+
+function decorateView(view) {
+  if (!view) return;
+  observeReveal(view);
+  if (prefersReduced()) return;
+  view.querySelectorAll(".kpi-value").forEach((el) => animateCounter(el));
+}
+
+function updateScrollUI() {
+  scrollTicking = false;
+  const doc = document.documentElement;
+  const max = doc.scrollHeight - window.innerHeight;
+  const progress = max > 0 ? Math.min(Math.max(window.scrollY / max, 0), 1) : 0;
+  const bar = $("#scrollProgress");
+  if (bar) bar.style.transform = `scaleX(${progress})`;
+  const topbar = $(".topbar");
+  if (topbar) topbar.classList.toggle("scrolled", window.scrollY > 8);
+  const aurora = $("#aurora");
+  if (aurora && !prefersReduced()) {
+    aurora.style.transform = `translate3d(0, ${Math.round(-window.scrollY * 0.035)}px, 0)`;
+  }
+}
+
+function setupScrollUI() {
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (scrollTicking) return;
+      scrollTicking = true;
+      requestAnimationFrame(updateScrollUI);
+    },
+    { passive: true }
+  );
+  window.addEventListener("resize", updateScrollUI);
+  updateScrollUI();
+}
 
 function currentRoute() {
   const raw = location.hash.replace(/^#/, "") || "/market";
@@ -55,6 +172,7 @@ async function renderRoute() {
   const token = ++renderToken;
   const { route, params } = currentRoute();
   disposeCharts();
+  cleanupReveal();
   closeSearch();
   setActiveNav(route.nav);
   $("#crumb").textContent = route.crumb;
@@ -72,6 +190,14 @@ async function renderRoute() {
     view.innerHTML = `<div class="card"><div class="card-body"><div class="error-box">${escapeHtml(error.message || "页面加载失败")}</div></div></div>`;
   }
   if (token !== renderToken) return;
+  if (instantRender) {
+    // 主题切换时由 View Transition 负责整体过渡，卡片直接呈现，避免重复入场与数字重播
+    view?.querySelectorAll(".card, .kpi-card, .page-head, .callout").forEach((el) => {
+      el.classList.add("reveal", "is-revealed");
+    });
+  } else {
+    decorateView(view);
+  }
   setActiveNav(route.nav);
   resizeCharts();
 }
@@ -194,8 +320,19 @@ function setupSearch() {
   document.addEventListener("click", (event) => {
     if (!event.target.closest(".global-search")) panel.classList.remove("open");
   });
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+  const kbd = $("#searchKbd");
+  if (kbd) kbd.textContent = isMac ? "⌘K" : "Ctrl K";
   document.addEventListener("keydown", (event) => {
-    if (event.key === "/" && !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {
+    const inField = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "");
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      input.focus();
+      input.select();
+      if (results && input.value.trim()) panel.classList.add("open");
+      return;
+    }
+    if (event.key === "/" && !inField) {
       event.preventDefault();
       input.focus();
     }
@@ -261,32 +398,85 @@ function updateThemeButton() {
   button.innerHTML = `<svg class="icon"><use href="#i-${theme === "light" ? "moon" : "sun"}"/></svg>`;
   button.title = theme === "light" ? "切换深色模式" : "切换浅色模式";
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", theme === "light" ? "#f4f6fa" : "#080a0f");
+  if (meta) meta.setAttribute("content", theme === "light" ? "#f3f6fa" : "#080a0f");
 }
+
+let instantRender = false;
+let themeTarget = null;
+let themeSeq = 0;
 
 function setupTheme() {
   updateThemeButton();
   $("#themeBtn")?.addEventListener("click", async () => {
-    const next = currentTheme() === "light" ? "dark" : "light";
+    const root = document.documentElement;
+    const button = $("#themeBtn");
+    const from = themeTarget || currentTheme();
+    const next = from === "light" ? "dark" : "light";
+    const seq = ++themeSeq;
+    themeTarget = next;
     const scrollY = window.scrollY;
-    document.documentElement.dataset.theme = next;
-    try {
-      localStorage.setItem("fundscope.theme", next);
-    } catch (error) { /* ignore */ }
-    updateThemeButton();
-    await renderRoute();
-    window.scrollTo({ top: scrollY, behavior: "instant" });
+
+    // 圆形揭示以主题按钮为圆心：记录圆心与覆盖视口所需半径
+    if (button) {
+      const rect = button.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      const radius = Math.ceil(
+        Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y))
+      );
+      root.style.setProperty("--theme-x", `${Math.round(x)}px`);
+      root.style.setProperty("--theme-y", `${Math.round(y)}px`);
+      root.style.setProperty("--theme-r", `${radius}px`);
+    }
+
+    const apply = async () => {
+      instantRender = true;
+      try {
+        root.dataset.theme = next;
+        try {
+          localStorage.setItem("fundscope.theme", next);
+        } catch (error) { /* ignore */ }
+        updateThemeButton();
+        await renderRoute();
+      } finally {
+        if (seq === themeSeq) {
+          instantRender = false;
+          themeTarget = null;
+        }
+        window.scrollTo({ top: scrollY, behavior: "instant" });
+      }
+    };
+    if (prefersReduced()) {
+      await apply();
+      return;
+    }
+    if (typeof document.startViewTransition === "function") {
+      root.classList.add("theme-switching");
+      const transition = document.startViewTransition(apply);
+      transition.finished
+        .finally(() => {
+          if (seq === themeSeq) root.classList.remove("theme-switching");
+        })
+        .catch(() => {});
+    } else {
+      root.classList.add("theme-fade");
+      await apply();
+      window.setTimeout(() => root.classList.remove("theme-fade"), 380);
+    }
   });
 }
 
 async function boot() {
+  document.documentElement.classList.add("js-reveal");
   setupSidebar();
   setupSearch();
   setupQuarterPill();
   setupTheme();
+  setupScrollUI();
   window.addEventListener("hashchange", renderRoute);
   window.addEventListener("resize", resizeCharts);
   await loadMeta();
+  updateThemeButton();
   if (!location.hash) location.hash = "#/market";
   await renderRoute();
 }

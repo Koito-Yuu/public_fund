@@ -77,7 +77,11 @@ def slice_range(points: list[list], span: str = "all") -> list[list]:
     if span == "ytd":
         start = date(end.year, 1, 1)
     elif span.endswith("y") and span[:-1].isdigit():
-        start = end.replace(year=end.year - int(span[:-1]))
+        try:
+            start = end.replace(year=end.year - int(span[:-1]))
+        except ValueError:
+            # 2 月 29 日回退一年不是合法日期，按 2 月 28 日处理
+            start = date(end.year - int(span[:-1]), end.month, 28)
     elif span.endswith("m") and span[:-1].isdigit():
         month = end.month - int(span[:-1])
         year = end.year + (month - 1) // 12
@@ -455,10 +459,11 @@ def risk_metrics(points: list[list], benchmark_points: list[list] | None = None)
         if tracking_error and tracking_error > 0
         else None
     )
-    downside = pr[pr < 0]
+    # 下行标准差：对全样本取 min(r, 0) 的均方根（MAR = 0），再年化
+    downside = np.minimum(pr, 0.0)
     downside_deviation = (
-        float(np.std(downside, ddof=1) * math.sqrt(252) * 100)
-        if len(downside) > 2
+        float(np.sqrt(np.mean(downside ** 2)) * math.sqrt(252) * 100)
+        if len(pr) > 2 and bool((downside < 0).any())
         else None
     )
     sortino = (

@@ -39,6 +39,10 @@
 
 环境：Python 3.10+。
 
+Windows 可直接双击根目录的 `start.cmd` 一键启动：自动检查 Python 与依赖、8765 被占用时自动切换空闲端口，并打开浏览器。
+
+运行单元测试：`python -m unittest discover -s tests`。
+
 ```bash
 # 1. 安装依赖
 python -m venv .venv

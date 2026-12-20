@@ -2,7 +2,7 @@ import { api } from "../api.js";
 import { C, disposeCharts, heatmapChart, makeChart, palette, tooltipStyle } from "../charts.js";
 import { getPortfolio, setPortfolio } from "../store.js";
 import {
-  $, $$, debounce, escapeHtml, fmtPct, fmtYi, openModal, pageLoading, toast, tone,
+  $, $$, debounce, escapeHtml, fmtPct, fmtPctHtml, fmtYi, openModal, pageLoading, toast, tone,
 } from "../utils.js";
 
 let outsideClickBound = false;
@@ -50,14 +50,6 @@ function builderHtml(items, mode) {
         : `<div class="pf-weight"><input type="number" min="0" max="100" step="1" value="${item.weight ?? 0}" data-weight="${index}"></div>`}
       <button class="icon-btn" style="width:30px;height:30px" data-remove="${index}" title="移除"><svg class="icon" style="width:15px;height:15px"><use href="#i-close"/></svg></button>
     </div>`).join("");
-}
-
-function insightsHtml(insights) {
-  return `<div class="insights">${insights.map((item) => `
-    <div class="insight ${item.level}">
-      <span class="insight-dot"></span>
-      <div><div class="insight-title">${escapeHtml(item.title)}</div><div class="insight-text">${escapeHtml(item.text)}</div></div>
-    </div>`).join("")}</div>`;
 }
 
 function holdingsTable(result) {
@@ -186,13 +178,13 @@ function drawBacktest(data, key) {
   const select = $("#backtestStrategy");
   if (select) select.value = selected;
   const kpis = [
-    ["区间收益", fmtPct(metrics.total_return), tone(metrics.total_return)],
-    ["年化收益", fmtPct(metrics.annual_return), tone(metrics.annual_return)],
-    ["年化波动", fmtPct(metrics.volatility, 2, false), ""],
+    ["区间收益", fmtPctHtml(metrics.total_return), tone(metrics.total_return)],
+    ["年化收益", fmtPctHtml(metrics.annual_return), tone(metrics.annual_return)],
+    ["年化波动", fmtPctHtml(metrics.volatility, 2, false), ""],
     ["夏普比率", metrics.sharpe ?? "—", "num"],
-    ["最大回撤", fmtPct(metrics.max_drawdown), "down"],
+    ["最大回撤", fmtPctHtml(metrics.max_drawdown), "down"],
     ["卡玛比率", metrics.calmar ?? "—", "num"],
-    ["年化超额", fmtPct(risk.excess_annual), tone(risk.excess_annual)],
+    ["年化超额", fmtPctHtml(risk.excess_annual), tone(risk.excess_annual)],
     ["信息比率", risk.information_ratio ?? "—", "num"],
   ];
   $("#backtestKpis").innerHTML = kpis.map(([label, value, cls]) => `<div class="stat"><div class="stat-label">${label}</div><div class="stat-value ${cls}">${value}</div></div>`).join("");
@@ -549,6 +541,8 @@ export async function render(el, params) {
         </div>
       </div>
 
+      ${(data.warnings || []).length ? `<div class="callout mt-16">${data.warnings.map(escapeHtml).join("<br/>")}</div>` : ""}
+
       <div class="card mt-16">
         <div class="card-head">
           <div><h3 class="card-title">组合收益曲线</h3><p class="card-sub">区间累计收益率 · 起点 0% · ${mode === "compare" ? "等权组合" : "按输入权重日度再平衡"}</p></div>
@@ -600,15 +594,6 @@ export async function render(el, params) {
                 </div>`).join("") || '<div class="dim small">暂无数据</div>'}
               </div>
             </div>
-            <div class="card-note">市值风格：${(data.cap || []).map((item) => `${item.name} ${item.share.toFixed(0)}%`).join(" · ") || "—"}</div>
-          </div>
-        </div>
-
-        <div class="card span-12">
-          <div class="card-head"><div><h3 class="card-title">组合诊断</h3><p class="card-sub">基于持仓重叠、相关性、行业暴露与费率</p></div></div>
-          <div class="card-body">
-            ${insightsHtml(data.insights)}
-            ${(data.warnings || []).length ? `<div class="callout mt-12">${data.warnings.map(escapeHtml).join("<br/>")}</div>` : ""}
           </div>
         </div>
 

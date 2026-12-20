@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { addToPortfolio } from "../store.js";
 import {
-  $, $$, debounce, escapeHtml, fmtPct, fmtYi, openModal, stars, toast, tone,
+  $, $$, debounce, escapeHtml, fmtPct, fmtPctHtml, fmtYi, fmtYiHtml, openModal, stars, toast, tone,
 } from "../utils.js";
 
 const CATEGORIES = [
@@ -331,13 +331,13 @@ export async function render(el, params) {
       $("#coverageNote").textContent = `持有人快照 ${data.coverage.holders.toLocaleString("en-US")} 只 · 规模覆盖 ${data.coverage.scales.toLocaleString("en-US")} 只`;
       $("#filterCoverage").textContent = `持有人覆盖 ${data.coverage.holders.toLocaleString("en-US")} 只`;
       $("#statsStrip").innerHTML = `
-        <div class="stat"><div class="stat-label">匹配基金</div><div class="stat-value">${data.total.toLocaleString("en-US")}</div></div>
-        <div class="stat"><div class="stat-label">近1年中位数</div><div class="stat-value ${tone(data.stats.median_r1y)}">${fmtPct(data.stats.median_r1y)}</div></div>
-        <div class="stat"><div class="stat-label">规模中位数</div><div class="stat-value">${data.stats.median_scale ? fmtYi(data.stats.median_scale) : "—"}</div></div>
-        <div class="stat"><div class="stat-label">持有人样本</div><div class="stat-value">${Number(data.stats.holder_filtered || 0).toLocaleString("en-US")}</div></div>
-        <div class="stat"><div class="stat-label">机构占比中位数</div><div class="stat-value">${data.stats.median_institution ?? "—"}%</div></div>
-        <div class="stat"><div class="stat-label">高机构（≥30%）</div><div class="stat-value">${Number(data.stats.high_institution || 0).toLocaleString("en-US")}</div></div>
-        <div class="stat"><div class="stat-label">4433 入选</div><div class="stat-value" style="color:var(--gold)">${Number(data.stats.four_count || 0).toLocaleString("en-US")}</div></div>
+        <div class="stat"><div class="stat-label">匹配基金</div><div class="stat-value">${data.total.toLocaleString("en-US")}<span class="unit">只</span></div></div>
+        <div class="stat"><div class="stat-label">近1年中位数</div><div class="stat-value ${tone(data.stats.median_r1y)}">${fmtPctHtml(data.stats.median_r1y)}</div></div>
+        <div class="stat"><div class="stat-label">规模中位数</div><div class="stat-value">${data.stats.median_scale ? fmtYiHtml(data.stats.median_scale) : "—"}</div></div>
+        <div class="stat"><div class="stat-label">持有人样本</div><div class="stat-value">${Number(data.stats.holder_filtered || 0).toLocaleString("en-US")}<span class="unit">只</span></div></div>
+        <div class="stat"><div class="stat-label">机构占比中位数</div><div class="stat-value">${data.stats.median_institution === null || data.stats.median_institution === undefined ? "—" : `${data.stats.median_institution}<span class="unit">%</span>`}</div></div>
+        <div class="stat"><div class="stat-label">高机构（≥30%）</div><div class="stat-value">${Number(data.stats.high_institution || 0).toLocaleString("en-US")}<span class="unit">只</span></div></div>
+        <div class="stat"><div class="stat-label">4433 入选</div><div class="stat-value" style="color:var(--gold)">${Number(data.stats.four_count || 0).toLocaleString("en-US")}<span class="unit">只</span></div></div>
       `;
       $("#screenerBody").innerHTML = data.rows.length
         ? data.rows.map((row, index) => rowHtml(row, index, state, data.page_size)).join("")

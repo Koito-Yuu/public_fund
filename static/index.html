@@ -20,6 +20,7 @@
   <link rel="modulepreload" href="/static/js/api.js">
   <link rel="modulepreload" href="/static/js/store.js">
   <link rel="modulepreload" href="/static/js/utils.js">
+  <link rel="modulepreload" href="/static/js/picker.js">
   <link rel="modulepreload" href="/static/js/charts.js">
   <link rel="modulepreload" href="/static/js/views/market.js">
   <link rel="modulepreload" href="/static/js/views/stocks.js">
@@ -32,6 +33,12 @@
   <link rel="stylesheet" href="/static/css/app.css">
 </head>
 <body>
+  <div class="scroll-progress" id="scrollProgress" aria-hidden="true"></div>
+  <div class="aurora" id="aurora" aria-hidden="true">
+    <span class="aurora-blob aurora-a"></span>
+    <span class="aurora-blob aurora-b"></span>
+    <span class="aurora-blob aurora-c"></span>
+  </div>
   <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
     <symbol id="i-market" viewBox="0 0 24 24"><path d="M4 19V9m5 10V5m5 14v-7m5 7V8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
     <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
@@ -58,7 +65,9 @@
       <a class="brand" href="#/market">
         <span class="brand-mark">
           <svg viewBox="0 0 32 32" aria-hidden="true">
-            <path d="M6 24V15m6 9V9m6 15v-6m6 6V6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+            <path d="M24.6 9.6A10.2 10.2 0 1 0 25.4 19.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity=".55"/>
+            <path d="M8.8 20.6 13.2 15.7l3.1 2.5 6-7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="24.6" cy="9.4" r="2.2" fill="currentColor"/>
           </svg>
         </span>
         <span class="brand-copy">
@@ -97,7 +106,7 @@
         <div class="global-search" id="globalSearchWrap">
           <svg class="icon search-icon"><use href="#i-search"/></svg>
           <input id="globalSearch" type="text" autocomplete="off" placeholder="搜索基金代码、名称或重仓股" aria-label="全局搜索">
-          <kbd>/</kbd>
+          <kbd id="searchKbd">⌘K</kbd>
           <div class="search-panel" id="searchPanel"></div>
         </div>
 
@@ -113,7 +122,7 @@
 
       <footer class="app-foot">
         <span>数据来自公开披露，经本地缓存整理 · 仅用于研究，不构成投资建议</span>
-        <span id="footSource">天天基金 · 东方财富 · 雪球 · 巨潮资讯</span>
+        <span id="footSource">天天基金 · 东方财富 · 雪球 · 巨潮资讯 · akshare</span>
       </footer>
     </div>
     <div class="mobile-backdrop" id="mobileBackdrop"></div>

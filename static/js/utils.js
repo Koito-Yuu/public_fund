@@ -34,12 +34,27 @@ export function fmtPct(value, digits = 2, sign = true) {
   return `${sign && n > 0 ? "+" : ""}${n.toFixed(digits)}%`;
 }
 
+/* 统计块用：数值与单位分开排版，单位由 CSS 以更小字号呈现 */
+export function fmtPctHtml(value, digits = 2, sign = true) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
+  const n = Number(value);
+  return `${sign && n > 0 ? "+" : ""}${n.toFixed(digits)}<span class="unit">%</span>`;
+}
+
 export function fmtYi(value, digits = 2) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
   const n = Number(value);
-  if (Math.abs(n) >= 10000) return `${(n / 10000).toFixed(2)}万亿`;
-  if (Math.abs(n) >= 100) return `${n.toFixed(1)}亿`;
-  return `${n.toFixed(digits)}亿`;
+  const fmt = (v, d) =>
+    v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+  if (Math.abs(n) >= 10000) return `${fmt(n / 10000, 2)}万亿`;
+  if (Math.abs(n) >= 100) return `${fmt(n, 1)}亿`;
+  return `${fmt(n, digits)}亿`;
+}
+
+export function fmtYiHtml(value, digits = 2) {
+  const plain = fmtYi(value, digits);
+  const match = plain.match(/^(.+?)(万亿|亿)$/);
+  return match ? `${match[1]}<span class="unit">${match[2]}</span>` : plain;
 }
 
 export function fmtYuan(value, digits = 1) {
@@ -103,28 +118,57 @@ export function toast(message, type = "") {
 
 export function openModal(title, html) {
   const root = $("#modalRoot");
+  const previousFocus = document.activeElement;
   root.innerHTML = `
     <div class="modal-backdrop">
-      <div class="modal-card">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
         <div class="modal-head">
           <h3>${escapeHtml(title)}</h3>
-          <button class="modal-close" aria-label="关闭">${svgIcon("close")}</button>
+          <button class="modal-close" aria-label="关闭" type="button">${svgIcon("close")}</button>
         </div>
         <div class="modal-body">${html}</div>
       </div>
     </div>`;
+  const card = root.querySelector(".modal-card");
+  const focusable = () =>
+    $$(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      card
+    );
   const onKey = (event) => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape") {
+      close();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const items = focusable();
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
   };
   const close = () => {
     root.innerHTML = "";
     document.removeEventListener("keydown", onKey);
+    if (previousFocus && typeof previousFocus.focus === "function") {
+      previousFocus.focus({ preventScroll: true });
+    }
   };
   root.querySelector(".modal-close").onclick = close;
   root.querySelector(".modal-backdrop").onclick = (event) => {
     if (event.target === event.currentTarget) close();
   };
   document.addEventListener("keydown", onKey);
+  requestAnimationFrame(() => {
+    const items = focusable();
+    (items[0] || root.querySelector(".modal-close"))?.focus({ preventScroll: true });
+  });
   return close;
 }
 

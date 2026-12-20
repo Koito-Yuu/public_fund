@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { C, barChart, donutChart, grad, lineChart, makeChart, palette, scatterChart, tooltipStyle, axisX, axisY } from "../charts.js";
 import { addRecent, getLastQuarter, setLastQuarter } from "../store.js";
-import { $, $$, debounce, deltaChip, escapeHtml, fmtInt, fmtPct, fmtYi, pageLoading, toast } from "../utils.js";
+import { $, $$, debounce, deltaChip, escapeHtml, fmtInt, fmtPct, fmtPctHtml, fmtYi, fmtYiHtml, pageLoading, toast } from "../utils.js";
 
 function colorMap(industries) {
   const map = new Map();
@@ -14,9 +14,9 @@ function kpiCards(data) {
   return `
     <div class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-label">全市场基金 <span class="badge badge-dim">代码口径</span></div>
+        <div class="kpi-label">全市场基金</div>
         <div class="kpi-value">${fmtInt(k.fund_total)}<small>只</small></div>
-        <div class="kpi-sub">覆盖公募基金全部代码，含不同份额</div>
+        <div class="kpi-sub">含不同份额类别</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">本季重仓股 ${data.partial ? '<span class="badge badge-gold">披露中</span>' : ""}</div>
@@ -25,7 +25,7 @@ function kpiCards(data) {
       </div>
       <div class="kpi-card">
         <div class="kpi-label">公募重仓总市值</div>
-        <div class="kpi-value">${fmtYi(k.total_value)}</div>
+        <div class="kpi-value">${fmtYiHtml(k.total_value)}</div>
         <div class="kpi-sub">百亿级重仓股 ${k.big_count} 只</div>
       </div>
       <div class="kpi-card gold">
@@ -42,7 +42,10 @@ export async function render(el, params, state) {
   if (!el.isConnected) return;
   state.meta = meta;
   const available = meta.quarters.filter((q) => q.available);
-  const quarter = params.quarter || getLastQuarter() || meta.latest_quarter;
+  let quarter = params.quarter || getLastQuarter() || meta.latest_quarter;
+  if (available.length && !available.some((q) => q.quarter === quarter)) {
+    quarter = (available.find((q) => q.quarter === meta.latest_quarter) || available[0]).quarter;
+  }
   let data;
   try {
     data = await api.market(quarter);
@@ -71,7 +74,7 @@ export async function render(el, params, state) {
       </div>
     </div>
 
-    <div class="callout teal" style="margin-bottom:16px">${escapeHtml(data.disclosure)}</div>
+    ${data.partial ? '<div class="callout teal" style="margin-bottom:16px">当前报告期处于披露窗口，数据仍在持续更新。</div>' : ""}
 
     ${kpiCards(data)}
 
@@ -89,7 +92,6 @@ export async function render(el, params, state) {
         </div>
         <div class="card-body">
           <div id="leaderChart" class="chart chart-lg"></div>
-          <div class="card-note">“持有基金数”统计将该股列入前十大重仓的基金数量，全量披露报告期（Q2/Q4）会显著高于季报口径。</div>
         </div>
       </div>
 
@@ -119,7 +121,6 @@ export async function render(el, params, state) {
         </div>
         <div class="card-body">
           <div id="bubbleChart" class="chart chart-lg"></div>
-          <div class="card-note">同比口径用于规避 Q2/Q4 全量披露带来的计数跳变；气泡颜色代表申万一级行业。</div>
         </div>
       </div>
 
@@ -142,7 +143,6 @@ export async function render(el, params, state) {
         </div>
         <div class="card-body">
           <div class="mover-panels" id="moversWrap"></div>
-          <div class="card-note">环比为相邻报告期对比，Q2/Q4 已按逐基金还原为前十大口径（与重仓股透视一致）；上方抱团榜为全量披露口径，两者基金数不可直接比较。</div>
         </div>
       </div>
 
@@ -152,7 +152,6 @@ export async function render(el, params, state) {
             <h3 class="card-title">行业持仓占比趋势</h3>
             <p class="card-sub">最近 6 个报告期 · 申万一级行业 · 重仓市值占比</p>
           </div>
-          <span class="badge badge-dim">同比口径可比</span>
         </div>
         <div class="card-body"><div id="trendChart" class="chart chart-lg"></div></div>
       </div>
@@ -172,13 +171,12 @@ export async function render(el, params, state) {
             <div id="marketHolderChart" class="chart" style="height:280px"></div>
           </div>
           <div id="marketHolderTrend" class="callout teal mt-12" style="display:none"></div>
-          <div class="card-note">机构与个人为同一口径下的两类持有人，合计约 99%，其余为未披露/未归类份额；内部持有为单独披露的明细指标（图中使用右轴），不与机构、个人相加，也不等同于基金公司自有资金自购。</div>
           ` : '<div class="empty">暂无全市场持有人结构数据</div>'}
         </div>
       </div>
     </div>
 
-    <div class="note mt-16">数据 ${data.fetched_at || data.updated_at} 抓取 · 来源：天天基金 / 东方财富数据中心 · 全市场聚合覆盖约 ${fmtInt(data.kpis.stock_count)} 只重仓股 · 仅展示前十大重仓口径。</div>
+    <div class="note mt-16">数据更新 ${data.fetched_at || data.updated_at}</div>
   `;
 
   const industrySelect = $("#bubbleIndustry");
@@ -250,7 +248,7 @@ export async function render(el, params, state) {
         <span class="legend-dot" style="background:${colors.get(item.name) || C.accent}"></span>
         <span class="legend-name">${escapeHtml(item.name)}</span>
         <span class="legend-val">${item.share.toFixed(1)}%</span>
-        <span class="legend-delta ${item.delta > 0 ? "up" : item.delta < 0 ? "down" : "dim"}">${item.delta === null ? "" : `${item.delta > 0 ? "+" : ""}${item.delta.toFixed(1)}pp`}</span>
+        <span class="legend-delta ${item.delta > 0 ? "up" : item.delta < 0 ? "down" : "dim"}">${item.delta === null ? "" : `${item.delta > 0 ? "+" : ""}${item.delta.toFixed(1)} 个百分点`}</span>
       </div>`)
       .join("");
   };
@@ -302,7 +300,7 @@ export async function render(el, params, state) {
     if (!list?.length) return `<div class="mover-panel">${head}<div class="empty tiny">暂无数据</div></div>`;
     return `<div class="mover-panel">${head}
       <div class="mover-table">
-        <div class="mover-tr mover-th"><span>个股</span><span>今年</span><span>去年</span><span>增减</span><span>幅度</span></div>
+        <div class="mover-tr mover-th"><span>个股</span><span title="本报告期持有基金数">本期</span><span title="上一报告期持有基金数">上期</span><span title="基金数增减">增减</span><span title="基金数环比幅度">幅度</span></div>
         ${list.map((item) => `<div class="mover-tr clickable" data-stock="${item.code}">
           <span class="mover-name">${escapeHtml(item.name)} <span class="tiny dim">${escapeHtml(item.industry)}</span></span>
           <span class="mover-num">${fmtInt(item.fund_count)}</span>
@@ -341,16 +339,32 @@ export async function render(el, params, state) {
     if (!hm?.dates?.length) return;
     const latest = hm.latest || {};
     const prev = hm.prev || {};
-    const pp = (now, before) => {
+    const deltaSpan = (now, before) => {
       if (now === null || now === undefined || before === null || before === undefined) return '<span class="dim">—</span>';
       const delta = now - before;
-      return `<span class="${delta > 0 ? "up" : delta < 0 ? "down" : "dim"}">${delta > 0 ? "+" : ""}${delta.toFixed(2)}pp</span>`;
+      return `<span class="${delta > 0 ? "up" : delta < 0 ? "down" : "dim"}">${delta > 0 ? "+" : ""}${delta.toFixed(2)} 个百分点</span>`;
     };
     $("#holderMarketKpis").innerHTML = `
-      <div class="stat"><div class="stat-label">机构持有</div><div class="stat-value">${latest.institution ?? "—"}%</div><div class="tiny">${pp(latest.institution, prev.institution)}</div></div>
-      <div class="stat"><div class="stat-label">个人持有</div><div class="stat-value">${latest.individual ?? "—"}%</div><div class="tiny">${pp(latest.individual, prev.individual)}</div></div>
-      <div class="stat"><div class="stat-label">内部持有</div><div class="stat-value" style="color:var(--gold)">${latest.internal ?? "—"}%</div><div class="tiny">${pp(latest.internal, prev.internal)}</div></div>
-      <div class="stat"><div class="stat-label">基金家数</div><div class="stat-value">${fmtInt(latest.fund_count)}</div><div class="tiny">${(latest.total_shares / 10000).toFixed(1)} 万亿份</div></div>
+      <div class="stat">
+        <div class="stat-label">机构持有</div>
+        <div class="stat-value">${fmtPctHtml(latest.institution, 2, false)}</div>
+        <div class="stat-aux">${deltaSpan(latest.institution, prev.institution)}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">个人持有</div>
+        <div class="stat-value">${fmtPctHtml(latest.individual, 2, false)}</div>
+        <div class="stat-aux">${deltaSpan(latest.individual, prev.individual)}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">内部持有</div>
+        <div class="stat-value" style="color:var(--gold)">${fmtPctHtml(latest.internal, 2, false)}</div>
+        <div class="stat-aux">${deltaSpan(latest.internal, prev.internal)}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">基金家数</div>
+        <div class="stat-value">${fmtInt(latest.fund_count)}</div>
+        <div class="stat-aux">总份额 ${(latest.total_shares / 10000).toFixed(1)}<span class="unit"> 万亿份</span></div>
+      </div>
     `;
     const start = Math.max(0, hm.dates.length - 12);
     const dates = hm.dates.slice(start).map((d) => d.slice(2, 7));
@@ -362,7 +376,7 @@ export async function render(el, params, state) {
     const trendNode = $("#marketHolderTrend");
     if (trendNode) {
       trendNode.style.display = "block";
-      trendNode.innerHTML = `近 ${years} 年：机构持有比例 ${hm.institution[start] ?? "—"}% → ${hm.institution[hm.dates.length - 1] ?? "—"}%（${instDelta >= 0 ? "+" : ""}${instDelta.toFixed(2)}pp），内部持有 ${hm.internal[start] ?? "—"}% → ${hm.internal[hm.dates.length - 1] ?? "—"}%（${internalDelta >= 0 ? "+" : ""}${internalDelta.toFixed(2)}pp）。`;
+      trendNode.innerHTML = `近 ${years} 年：机构持有比例 ${hm.institution[start] ?? "—"}% → ${hm.institution[hm.dates.length - 1] ?? "—"}%（${instDelta >= 0 ? "+" : ""}${instDelta.toFixed(2)} 个百分点），内部持有 ${hm.internal[start] ?? "—"}% → ${hm.internal[hm.dates.length - 1] ?? "—"}%（${internalDelta >= 0 ? "+" : ""}${internalDelta.toFixed(2)} 个百分点）。`;
     }
     makeChart($("#marketHolderChart"), {
       animationDuration: 500,

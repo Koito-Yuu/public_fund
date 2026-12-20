@@ -58,7 +58,7 @@ def main() -> None:
             log(f"      {quarter}: 跳过 ({exc})")
 
     log("[2.2/5] 前十大持仓聚合 ...")
-    for quarter in ("2026Q2", "2025Q4"):
+    for quarter in [q for q in quarters if ds.disclosure_kind(q) == "full"]:
         if not store.top10_progress_count(quarter):
             continue
         try:

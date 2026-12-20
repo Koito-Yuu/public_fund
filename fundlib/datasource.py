@@ -11,8 +11,9 @@ import math
 import re
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 from typing import Any, Callable
 
@@ -46,14 +47,71 @@ TTL_FLOWS = 7 * 24 * 3600
 _session = requests.Session()
 _session.headers.update(BASE_HEADERS)
 
-_fetch_locks: dict[str, threading.Lock] = {}
-_fetch_locks_guard = threading.Lock()
+_FETCH_LOCK_STRIPES = 64
+_fetch_locks = [threading.Lock() for _ in range(_FETCH_LOCK_STRIPES)]
 
-_universe_mem: list = [0.0, None]
+_universe_mem: list = [0.0, None, None]
+_UNIVERSE_MEM_TTL = 1800
 _quote_mem: dict[str, tuple[float, dict]] = {}
 _industry_miss: dict[str, float] = {}
 _holder_mem: list = [0.0, None]
 _company_mem: list = [0.0, None]
+
+_DETAIL_MEM_MAX = 512
+_detail_mem: dict[str, tuple[float, Any]] = {}
+
+
+def _mem_get(key: str, ttl: float) -> Any | None:
+    item = _detail_mem.get(key)
+    if not item:
+        return None
+    if store.OFFLINE or time.time() - item[0] < ttl:
+        # 命中后移到末尾，实现近似 LRU
+        _detail_mem.pop(key, None)
+        _detail_mem[key] = item
+        return item[1]
+    return None
+
+
+def _mem_set(key: str, value: Any) -> None:
+    if key in _detail_mem:
+        _detail_mem.pop(key, None)
+    elif len(_detail_mem) >= _DETAIL_MEM_MAX:
+        _detail_mem.pop(next(iter(_detail_mem)), None)
+    _detail_mem[key] = (time.time(), value)
+
+
+def _cached_detail(key: str, ttl: float) -> Any | None:
+    cached = _mem_get(key, ttl)
+    if cached is not None:
+        return cached
+    cached = store.cache_get(key, ttl)
+    if cached is not None:
+        _mem_set(key, cached)
+    return cached
+
+
+_bg_inflight: set[str] = set()
+_bg_guard = threading.Lock()
+
+
+def _refresh_bg(tag: str, fn) -> None:
+    """后台刷新已过期的数据源缓存（stale-while-revalidate），同一来源只保留一个刷新任务。"""
+    with _bg_guard:
+        if tag in _bg_inflight:
+            return
+        _bg_inflight.add(tag)
+
+    def _run():
+        try:
+            fn()
+        except Exception:
+            pass
+        finally:
+            with _bg_guard:
+                _bg_inflight.discard(tag)
+
+    threading.Thread(target=_run, daemon=True, name=f"datasource-refresh:{tag}").start()
 
 
 class DataError(RuntimeError):
@@ -65,10 +123,13 @@ class NotFoundError(DataError):
 
 
 def _lock_for(key: str) -> threading.Lock:
-    with _fetch_locks_guard:
-        if key not in _fetch_locks:
-            _fetch_locks[key] = threading.Lock()
-        return _fetch_locks[key]
+    # 使用固定数量的分段锁，避免每个基金代码常驻一把锁导致内存无限增长。
+    index = zlib.crc32(key.encode("utf-8")) % _FETCH_LOCK_STRIPES
+    return _fetch_locks[index]
+
+
+def _offline_blocked() -> DataError:
+    return DataError("离线只读模式：该数据未包含在预热快照中")
 
 
 def _req(
@@ -79,6 +140,8 @@ def _req(
     timeout: int = 20,
     tries: int = 3,
 ) -> requests.Response:
+    if store.OFFLINE:
+        raise _offline_blocked()
     last: Exception | None = None
     for attempt in range(tries):
         try:
@@ -92,14 +155,17 @@ def _req(
     raise DataError(str(last) if last else f"request failed: {url}")
 
 
-def _ak(fn: Callable, *args, **kwargs):
+def _ak(fn: Callable, *args, tries: int = 2, **kwargs):
+    if store.OFFLINE:
+        raise _offline_blocked()
     last: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(max(1, tries)):
         try:
             return fn(*args, **kwargs)
         except Exception as exc:  # akshare wraps many upstream errors
             last = exc
-            time.sleep(1.0 + attempt)
+            if attempt + 1 < max(1, tries):
+                time.sleep(1.0 + attempt)
     raise DataError(f"{getattr(fn, '__name__', 'akshare call')} failed: {last}")
 
 
@@ -162,6 +228,21 @@ def quarter_label(quarter: str) -> str:
 
 def disclosure_kind(quarter: str) -> str:
     return "full" if quarter.endswith(("Q2", "Q4")) else "top10"
+
+
+# 定期报告法定披露期（自然日近似）：季报 15 天、中报 60 天、年报 90 天
+_DISCLOSURE_LAG_DAYS = {"Q1": 15, "Q2": 60, "Q3": 15, "Q4": 90}
+
+
+def disclosure_window(quarter: str, today: date | None = None) -> bool:
+    """报告期是否仍处于法定披露窗口内（窗口内数据可能仍在陆续更新）。"""
+    try:
+        end = date.fromisoformat(quarter_to_date(quarter))
+    except (ValueError, TypeError):
+        return False
+    today = today or date.today()
+    lag = _DISCLOSURE_LAG_DAYS.get(str(quarter)[-2:], 15)
+    return end <= today <= end + timedelta(days=lag)
 
 
 # ---------------------------------------------------------------- universe ---
@@ -356,28 +437,41 @@ def _build_universe() -> list[dict]:
 
 def fund_universe(force: bool = False) -> list[dict]:
     now = time.time()
-    if not force and _universe_mem[1] is not None and now - _universe_mem[0] < 600:
+    if not force and _universe_mem[1] is not None and now - _universe_mem[0] < _UNIVERSE_MEM_TTL:
         return _universe_mem[1]
     if not force:
         cached = store.cache_get("universe:v2", TTL_UNIVERSE)
         if cached:
-            _universe_mem[0], _universe_mem[1] = now, cached
+            _universe_mem[0], _universe_mem[1], _universe_mem[2] = now, cached, None
             return cached
+        if not store.OFFLINE:
+            stale = store.cache_get("universe:v2")
+            if stale:
+                _universe_mem[0], _universe_mem[1], _universe_mem[2] = now, stale, None
+                _refresh_bg("universe", lambda: fund_universe(force=True))
+                return stale
     with _lock_for("universe"):
         if not force:
             cached = store.cache_get("universe:v2", TTL_UNIVERSE)
             if cached:
-                _universe_mem[0], _universe_mem[1] = now, cached
+                _universe_mem[0], _universe_mem[1], _universe_mem[2] = now, cached, None
                 return cached
         records = _build_universe()
         if records:
             store.cache_set("universe:v2", records)
-            _universe_mem[0], _universe_mem[1] = time.time(), records
+            _universe_mem[0], _universe_mem[1], _universe_mem[2] = time.time(), records, None
         return records
 
 
 def universe_map() -> dict[str, dict]:
-    return {r["code"]: r for r in fund_universe()}
+    rows = fund_universe()
+    cached = _universe_mem[2]
+    if cached is not None and _universe_mem[1] is rows:
+        return cached
+    mapping = {r["code"]: r for r in rows}
+    if _universe_mem[1] is rows:
+        _universe_mem[2] = mapping
+    return mapping
 
 
 def search_funds(query: str, limit: int = 12) -> list[dict]:
@@ -432,11 +526,11 @@ def _js_var(text: str, name: str) -> Any | None:
 
 def fund_pingzhong(code: str) -> dict:
     key = f"pingzhong:v2:{code}"
-    cached = store.cache_get(key, TTL_PINGZHONG)
+    cached = _cached_detail(key, TTL_PINGZHONG)
     if cached:
         return cached
     with _lock_for(key):
-        cached = store.cache_get(key, TTL_PINGZHONG)
+        cached = _cached_detail(key, TTL_PINGZHONG)
         if cached:
             return cached
         resp = _req(
@@ -463,6 +557,7 @@ def fund_pingzhong(code: str) -> dict:
         if not payload["name"]:
             raise DataError(f"未找到基金 {code} 的净值数据")
         store.cache_set(key, payload)
+        _mem_set(key, payload)
         return payload
 
 
@@ -507,7 +602,7 @@ def _clean_holdings_tables(html: str) -> list[dict]:
                 continue
             rows.append(
                 {
-                    "code": code if len(code) == 6 else code.zfill(5 if len(code) == 5 else len(code)),
+                    "code": code,
                     "name": name,
                     "weight": round(weight, 3),
                     "shares_wan": _num(row.get(c_shares)) if c_shares else None,
@@ -533,11 +628,11 @@ def _clean_holdings_tables(html: str) -> list[dict]:
 
 def fund_holdings(code: str, years: int = 3) -> list[dict]:
     key = f"holdings:{code}"
-    cached = store.cache_get(key, TTL_HOLDINGS)
+    cached = _cached_detail(key, TTL_HOLDINGS)
     if cached is not None:
         return cached
     with _lock_for(key):
-        cached = store.cache_get(key, TTL_HOLDINGS)
+        cached = _cached_detail(key, TTL_HOLDINGS)
         if cached is not None:
             return cached
         this_year = date.today().year
@@ -573,16 +668,17 @@ def fund_holdings(code: str, years: int = 3) -> list[dict]:
                 merged[item["quarter"]] = item
         result = sorted(merged.values(), key=lambda x: x["date"], reverse=True)
         store.cache_set(key, result)
+        _mem_set(key, result)
         return result
 
 
 def fund_industry_alloc(code: str, years: int = 2) -> list[dict]:
     key = f"industry:{code}"
-    cached = store.cache_get(key, TTL_INDUSTRY)
+    cached = _cached_detail(key, TTL_INDUSTRY)
     if cached is not None:
         return cached
     with _lock_for(key):
-        cached = store.cache_get(key, TTL_INDUSTRY)
+        cached = _cached_detail(key, TTL_INDUSTRY)
         if cached is not None:
             return cached
         headers = {"Referer": "https://fundf10.eastmoney.com/"}
@@ -634,16 +730,17 @@ def fund_industry_alloc(code: str, years: int = 2) -> list[dict]:
         ]
         result.sort(key=lambda x: x["date"], reverse=True)
         store.cache_set(key, result)
+        _mem_set(key, result)
         return result
 
 
 def fund_extra(code: str) -> dict:
     key = f"extra:{code}"
-    cached = store.cache_get(key, TTL_EXTRA)
+    cached = _cached_detail(key, TTL_EXTRA)
     if cached is not None:
         return cached
     with _lock_for(key):
-        cached = store.cache_get(key, TTL_EXTRA)
+        cached = _cached_detail(key, TTL_EXTRA)
         if cached is not None:
             return cached
         import akshare as ak
@@ -694,6 +791,7 @@ def fund_extra(code: str) -> dict:
         except Exception:
             pass
         store.cache_set(key, out)
+        _mem_set(key, out)
         return out
 
 
@@ -711,6 +809,12 @@ def manager_universe(force: bool = False) -> dict:
     if cached and not force:
         _manager_mem[0], _manager_mem[1] = now, cached
         return cached
+    if not force and not store.OFFLINE:
+        stale = store.cache_get("manager_universe:v1")
+        if stale:
+            _manager_mem[0], _manager_mem[1] = now, stale
+            _refresh_bg("manager_universe", lambda: manager_universe(force=True))
+            return stale
     with _lock_for("manager_universe"):
         cached = store.cache_get("manager_universe:v1", 24 * 3600)
         if cached and not force:
@@ -784,6 +888,12 @@ def fund_scale_map(force: bool = False) -> dict:
     if cached and not force:
         _scale_mem[0], _scale_mem[1] = now, cached
         return cached
+    if not force and not store.OFFLINE:
+        stale = store.cache_get("fund_scale_map:v1")
+        if stale:
+            _scale_mem[0], _scale_mem[1] = now, stale
+            _refresh_bg("fund_scale_map", lambda: fund_scale_map(force=True))
+            return stale
     with _lock_for("fund_scale_map"):
         cached = store.cache_get("fund_scale_map:v1", 24 * 3600)
         if cached and not force:
@@ -874,11 +984,11 @@ def fund_holder_rows(code: str) -> list[dict]:
 
 def fund_manager_history(code: str) -> list[dict]:
     key = f"manager_history:v1:{code}"
-    cached = store.cache_get(key, 7 * 24 * 3600)
+    cached = _cached_detail(key, 7 * 24 * 3600)
     if cached is not None:
         return cached
     with _lock_for(key):
-        cached = store.cache_get(key, 7 * 24 * 3600)
+        cached = _cached_detail(key, 7 * 24 * 3600)
         if cached is not None:
             return cached
         try:
@@ -919,6 +1029,7 @@ def fund_manager_history(code: str) -> list[dict]:
             )
         rows.sort(key=lambda x: x["start"])
         store.cache_set(key, rows)
+        _mem_set(key, rows)
         return rows
 
 
@@ -1008,14 +1119,14 @@ def _report_section(text: str, starts: list[str], stops: list[str], limit: int =
 def fund_report(code: str, report_type: str = "latest") -> dict:
     key = f"report:v4:{report_type}:{code}"
     fail_key = f"report:fail:v2:{report_type}:{code}"
-    cached = store.cache_get(key, 7 * 24 * 3600)
+    cached = _cached_detail(key, 7 * 24 * 3600)
     if cached is not None:
         return cached
-    failed = store.cache_get(fail_key, 900)
+    failed = _cached_detail(fail_key, 900)
     if failed is not None:
         return failed
     with _lock_for(key):
-        cached = store.cache_get(key, 7 * 24 * 3600)
+        cached = _cached_detail(key, 7 * 24 * 3600)
         if cached is not None:
             return cached
         try:
@@ -1044,6 +1155,7 @@ def fund_report(code: str, report_type: str = "latest") -> dict:
         if not candidates:
             result = {"available": False, "reports": []}
             store.cache_set(key, result)
+            _mem_set(key, result)
             return result
         if report_type == "annual":
             annual = [item for item in candidates if item["kind"] == "年报"]
@@ -1097,8 +1209,10 @@ def fund_report(code: str, report_type: str = "latest") -> dict:
         }
         if result["available"]:
             store.cache_set(key, result)
+            _mem_set(key, result)
         else:
             store.cache_set(fail_key, result)
+            _mem_set(fail_key, result)
         return result
 
 
@@ -1163,35 +1277,200 @@ def _fetch_tencent_quotes(codes: list[str]) -> list[dict]:
     return out
 
 
-def _fetch_industry_one(code: str) -> dict | None:
+def _em_secid(code: str) -> str | None:
     if not re.fullmatch(r"\d{6}", code):
         return None
-    if code.startswith("920"):
-        prefix = "BJ"
-    elif code.startswith(("6", "9")):
-        prefix = "SH"
-    elif code.startswith(("4", "8")):
-        prefix = "BJ"
-    else:
-        prefix = "SZ"
-    try:
-        resp = _req(
-            "https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax",
-            {"code": f"{prefix}{code}"},
-            headers={"Referer": "https://emweb.securities.eastmoney.com/"},
-            timeout=15,
-            tries=2,
-        )
-        boards = resp.json().get("ssbk") or []
-    except Exception:
-        return None
-    ranked = sorted(
-        [b for b in boards if b.get("BOARD_NAME") and b.get("BOARD_RANK")],
-        key=lambda b: b.get("BOARD_RANK") or 99,
+    # 北交所（4/8 开头及 920）使用市场代码 0，沪市 1，深市 0
+    if code.startswith(("4", "8", "920")):
+        return f"0.{code}"
+    if code.startswith(("6", "9")):
+        return f"1.{code}"
+    return f"0.{code}"
+
+
+def _fetch_eastmoney_quotes(codes: list[str]) -> list[dict]:
+    """东方财富 push2 批量行情：单次可拉 100+ 只，含 PE/PB/总市值/流通市值。"""
+    secids = [s for s in (_em_secid(c) for c in codes) if s]
+    if not secids:
+        return []
+    resp = _req(
+        "https://push2.eastmoney.com/api/qt/ulist.np/get",
+        {
+            "fltt": "2",
+            "invt": "2",
+            "secids": ",".join(secids),
+            "fields": "f12,f14,f2,f3,f9,f23,f20,f21",
+        },
+        headers={"Referer": "https://quote.eastmoney.com/"},
+        timeout=20,
     )
-    level1 = ranked[0]["BOARD_NAME"] if ranked else "其他"
-    level2 = ranked[1]["BOARD_NAME"] if len(ranked) > 1 else level1
-    return {"code": code, "industry": level1, "industry_l2": level2}
+    payload = resp.json()
+    diff = (payload.get("data") or {}).get("diff") or []
+    out = []
+    for item in diff:
+        code = str(item.get("f12") or "")
+        if not code:
+            continue
+        pe = _num(item.get("f9"))
+        pb = _num(item.get("f23"))
+        out.append(
+            {
+                "code": code,
+                "name": item.get("f14") or "",
+                "price": _num(item.get("f2")),
+                "pct": _num(item.get("f3")),
+                "pe": pe if pe and pe > 0 else None,
+                "pb": pb if pb and pb > 0 else None,
+                "float_cap": _num(item.get("f21")) or None,
+                "mktcap": _num(item.get("f20")) or None,
+            }
+        )
+    return out
+
+
+_AK_SPOT = {"ts": 0.0, "rows": {}, "fail": 0.0}
+_AK_SPOT_TTL = 600
+_AK_SPOT_LOCK = threading.Lock()
+
+
+def _fetch_akshare_quotes(codes: list[str]) -> list[dict]:
+    """akshare（东方财富）A 股实时行情快照：全市场拉取一次后缓存复用。"""
+    import akshare as ak
+
+    now = time.time()
+    rows = _AK_SPOT["rows"]
+    fresh = bool(rows) and now - float(_AK_SPOT["ts"]) <= _AK_SPOT_TTL
+    if not fresh:
+        with _AK_SPOT_LOCK:
+            now = time.time()
+            rows = _AK_SPOT["rows"]
+            fresh = bool(rows) and now - float(_AK_SPOT["ts"]) <= _AK_SPOT_TTL
+            if not fresh:
+                if now - float(_AK_SPOT["fail"]) < 120:
+                    if not rows:
+                        raise DataError("akshare 实时行情暂不可用")
+                else:
+                    try:
+                        df = _ak(ak.stock_zh_a_spot_em, tries=1)
+                    except DataError:
+                        _AK_SPOT["fail"] = now
+                        if not rows:
+                            raise
+                    else:
+                        parsed: dict[str, dict] = {}
+                        for item in df.to_dict("records"):
+                            code = str(item.get("代码") or "").zfill(6)
+                            if len(code) != 6 or not code.isdigit():
+                                continue
+                            pe = _num(item.get("市盈率-动态"))
+                            pb = _num(item.get("市净率"))
+                            parsed[code] = {
+                                "code": code,
+                                "name": item.get("名称") or "",
+                                "price": _num(item.get("最新价")),
+                                "pct": _num(item.get("涨跌幅")),
+                                "pe": pe if pe and pe > 0 else None,
+                                "pb": pb if pb and pb > 0 else None,
+                                "float_cap": _num(item.get("流通市值")) or None,
+                                "mktcap": _num(item.get("总市值")) or None,
+                            }
+                        if parsed:
+                            _AK_SPOT["rows"] = parsed
+                            _AK_SPOT["ts"] = now
+                            _AK_SPOT["fail"] = 0.0
+                            rows = parsed
+                        else:
+                            _AK_SPOT["fail"] = now
+                            if not rows:
+                                raise DataError("akshare 实时行情返回为空")
+    if not rows:
+        return []
+    return [dict(rows[c]) for c in codes if c in rows]
+
+
+def _fetch_quotes(codes: list[str]) -> list[dict]:
+    """行情主源为 akshare 实时快照；akshare 不可用时降级到腾讯批量行情兜底。"""
+    out: dict[str, dict] = {}
+    try:
+        for item in _fetch_akshare_quotes(codes):
+            out[item["code"]] = item
+    except DataError:
+        pass
+    missing = [c for c in codes if c not in out]
+    if missing:
+        for i in range(0, len(missing), 60):
+            try:
+                for item in _fetch_tencent_quotes(missing[i : i + 60]):
+                    out[item["code"]] = item
+            except DataError:
+                continue
+        if not out:
+            try:
+                for item in _fetch_eastmoney_quotes(missing):
+                    out[item["code"]] = item
+            except (DataError, ValueError):
+                pass
+    return list(out.values())
+
+
+def _em_secucode(code: str) -> str:
+    if code.startswith(("4", "8", "920")):
+        suffix = "BJ"
+    elif code.startswith(("6", "9")):
+        suffix = "SH"
+    else:
+        suffix = "SZ"
+    return f"{code}.{suffix}"
+
+
+def _fetch_industry_batch(codes: list[str]) -> list[dict]:
+    """东方财富数据中心批量接口，一次取多只股票的申万一级/二级行业。"""
+    secucodes = [_em_secucode(c) for c in codes if re.fullmatch(r"\d{6}", c)]
+    if not secucodes:
+        return []
+    flt = "(SECUCODE in (" + ",".join('"' + s + '"' for s in secucodes) + "))(BOARD_RANK<=2)"
+    resp = _req(
+        "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+        {
+            "reportName": "RPT_F10_CORETHEME_BOARDTYPE",
+            "columns": "SECUCODE,BOARD_NAME,BOARD_RANK",
+            "filter": flt,
+            "pageNumber": "1",
+            "pageSize": str(min(len(secucodes) * 3, 500)),
+            "source": "HSF10",
+            "client": "PC",
+        },
+        headers={"Referer": "https://emweb.securities.eastmoney.com/"},
+        timeout=20,
+    )
+    payload = resp.json()
+    rows = ((payload.get("result") or {}).get("data") or []) if payload.get("success") else []
+    by_code: dict[str, dict] = {}
+    for row in rows:
+        code = str(row.get("SECUCODE") or "").split(".")[0]
+        name = row.get("BOARD_NAME")
+        if not code or not name:
+            continue
+        try:
+            rank = int(row.get("BOARD_RANK") or 99)
+        except (TypeError, ValueError):
+            rank = 99
+        entry = by_code.setdefault(code, {})
+        if rank == 1:
+            entry["industry"] = name
+        elif rank == 2:
+            entry["industry_l2"] = name
+    out = []
+    for code, item in by_code.items():
+        if item.get("industry"):
+            out.append(
+                {
+                    "code": code,
+                    "industry": item["industry"],
+                    "industry_l2": item.get("industry_l2") or item["industry"],
+                }
+            )
+    return out
 
 
 def stock_quotes_cached(codes: list[str]) -> dict[str, dict]:
@@ -1206,6 +1485,9 @@ def stock_quotes(codes: list[str], max_age: float = TTL_QUOTE) -> dict[str, dict
     codes = [c for c in dict.fromkeys(codes) if _tencent_symbol(c)]
     if not codes:
         return {}
+    if store.OFFLINE:
+        rows = store.stocks_get(codes)
+        return {c: rows[c] for c in codes if c in rows}
     now = time.time()
     mem_rows = {
         c: _quote_mem[c][1]
@@ -1222,11 +1504,8 @@ def stock_quotes(codes: list[str], max_age: float = TTL_QUOTE) -> dict[str, dict
     ]
     if stale:
         fresh: list[dict] = []
-        for i in range(0, len(stale), 60):
-            try:
-                fresh.extend(_fetch_tencent_quotes(stale[i : i + 60]))
-            except DataError:
-                continue
+        for i in range(0, len(stale), 120):
+            fresh.extend(_fetch_quotes(stale[i : i + 120]))
             time.sleep(0.08)
         if fresh:
             store.stocks_upsert(fresh)
@@ -1241,16 +1520,28 @@ def stock_quotes(codes: list[str], max_age: float = TTL_QUOTE) -> dict[str, dict
             or all_rows[c].get("industry") in ("其他", "未分类")
         )
         and now - _industry_miss.get(c, 0) > 7 * 24 * 3600
-    ]
+    ][:300]  # 单次最多补抓 300 只，按批请求避免逐只扇出
     if missing_industry:
+        chunks = [missing_industry[i : i + 50] for i in range(0, len(missing_industry), 50)]
+
+        def _fetch_industry_chunk(chunk: list[str]):
+            try:
+                return chunk, _fetch_industry_batch(chunk), True
+            except (DataError, ValueError):
+                return chunk, [], False
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_fetch_industry_chunk, chunks))
         industries = []
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            results = list(pool.map(_fetch_industry_one, missing_industry))
-        for code, item in zip(missing_industry, results):
-            if item:
-                industries.append(item)
-            else:
-                _industry_miss[code] = now
+        for chunk, found, ok in results:
+            by_code = {item["code"]: item for item in found}
+            for code in chunk:
+                item = by_code.get(code)
+                if item:
+                    industries.append(item)
+                elif ok:
+                    # 仅请求成功但确实无行业数据时才记为未命中；网络失败留待下次重试
+                    _industry_miss[code] = now
         if industries:
             store.stocks_set_industry(industries)
             for item in industries:
@@ -1321,6 +1612,11 @@ def _fetch_market(quarter: str) -> list[dict]:
 def market_quarter(quarter: str, force: bool = False, max_age: float | None = None) -> list[dict]:
     if max_age is None:
         max_age = 1800 if quarter >= recent_quarters(1)[0] else 7 * 24 * 3600
+    if store.OFFLINE:
+        rows = store.market_rows(quarter)
+        if rows:
+            return rows
+        raise DataError(f"离线只读模式：{quarter} 未包含在预热快照中")
     ts = store.market_quarter_ts(quarter)
     if not force and ts and time.time() - ts < max_age:
         rows = store.market_rows(quarter)
@@ -1464,11 +1760,11 @@ def market_holder_structure() -> dict:
 
 def fund_share_flows(code: str) -> list[dict]:
     key = f"flows:{code}"
-    cached = store.cache_get(key, TTL_FLOWS)
+    cached = _cached_detail(key, TTL_FLOWS)
     if cached is not None:
         return cached
     with _lock_for(key):
-        cached = store.cache_get(key, TTL_FLOWS)
+        cached = _cached_detail(key, TTL_FLOWS)
         if cached is not None:
             return cached
         try:
@@ -1525,72 +1821,140 @@ def fund_share_flows(code: str) -> list[dict]:
             )
         rows.sort(key=lambda x: x["date"], reverse=True)
         store.cache_set(key, rows)
+        _mem_set(key, rows)
         return rows
 
 
 def stock_kline(code: str, days: int = 320) -> list[list]:
+    """个股前复权日线：通过 akshare（腾讯证券）获取，按日期区间换算交易日数量。"""
     symbol = _tencent_symbol(code)
     if not symbol:
         return []
-    key = f"stock:kline:v1:{code}:{days}"
-    cached = store.cache_get(key, 3600)
+    key = f"stock:kline:v2:{code}:{days}"
+    cached = _cached_detail(key, 3600)
     if cached is not None:
         return cached
     with _lock_for(key):
-        cached = store.cache_get(key, 3600)
+        cached = _cached_detail(key, 3600)
         if cached is not None:
             return cached
+        import akshare as ak
+
+        end = date.today()
+        start = end - timedelta(days=int(days * 1.75) + 20)
         try:
-            resp = _req(
-                "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-                {"param": f"{symbol},day,,,{days},qfq"},
-                headers={"Referer": "https://gu.qq.com/"},
-                timeout=20,
+            df = _ak(
+                ak.stock_zh_a_hist_tx,
+                symbol=symbol,
+                start_date=start.strftime("%Y%m%d"),
+                end_date=end.strftime("%Y%m%d"),
+                adjust="qfq",
             )
-            payload = resp.json()
-        except (DataError, ValueError):
+        except DataError:
             return []
-        node = (payload.get("data") or {}).get(symbol) or {}
-        klines = node.get("qfqday") or node.get("day") or []
         values = []
-        for line in klines:
-            if len(line) >= 3:
-                close = _num(line[2])
-                if close is not None:
-                    values.append([line[0], close])
+        for item in df.to_dict("records"):
+            day = str(item.get("date"))[:10]
+            close = _num(item.get("close"))
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and close is not None:
+                values.append([day, close])
+        values = values[-days:]
         if values:
             store.cache_set(key, values)
+            _mem_set(key, values)
         return values
 
 
-def benchmark_series() -> dict:
-    cached = store.cache_get("benchmark:hs300:v2", TTL_BENCHMARK)
+BENCHMARK_INDICES: tuple[dict, ...] = (
+    {"id": "hs300", "name": "沪深300", "code": "000300", "symbol": "sh000300"},
+    {"id": "sse", "name": "上证指数", "code": "000001", "symbol": "sh000001"},
+    {"id": "szse", "name": "深证成指", "code": "399001", "symbol": "sz399001"},
+    {"id": "csi500", "name": "中证500", "code": "000905", "symbol": "sh000905"},
+    {"id": "csi1000", "name": "中证1000", "code": "000852", "symbol": "sh000852"},
+    {"id": "csi800", "name": "中证800", "code": "000906", "symbol": "sh000906"},
+    {"id": "chinext", "name": "创业板指", "code": "399006", "symbol": "sz399006"},
+    {"id": "star50", "name": "科创50", "code": "000688", "symbol": "sh000688"},
+    {"id": "sse50", "name": "上证50", "code": "000016", "symbol": "sh000016"},
+    {"id": "csi_a500", "name": "中证A500", "code": "000510", "symbol": "sh000510"},
+)
+BENCHMARK_BY_ID: dict[str, dict] = {row["id"]: row for row in BENCHMARK_INDICES}
+BENCHMARK_DEFAULT = "hs300"
+
+
+def benchmark_catalog() -> list[dict]:
+    return [{"id": row["id"], "name": row["name"]} for row in BENCHMARK_INDICES]
+
+
+def _index_klines_akshare_em(code: str) -> list[list]:
+    """akshare（东方财富）指数日线：一次返回指数发布以来完整历史。"""
+    import akshare as ak
+
+    df = _ak(
+        ak.index_zh_hist_em,
+        symbol=code,
+        period="daily",
+        start_date="19900101",
+        end_date="20500101",
+    )
+    values = []
+    for item in df.to_dict("records"):
+        day = str(item.get("日期"))[:10]
+        close = _num(item.get("收盘"))
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and close is not None:
+            values.append([day, close])
+    return values
+
+
+def _index_klines_akshare_tx(symbol: str) -> list[list]:
+    """akshare（腾讯证券）指数日线兜底。"""
+    import akshare as ak
+
+    df = _ak(
+        ak.stock_zh_a_hist_tx,
+        symbol=symbol,
+        start_date="19900101",
+        end_date=date.today().strftime("%Y%m%d"),
+        adjust="",
+    )
+    values = []
+    for item in df.to_dict("records"):
+        day = str(item.get("date"))[:10]
+        close = _num(item.get("close"))
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and close is not None:
+            values.append([day, close])
+    return values
+
+
+def benchmark_series(benchmark_id: str = BENCHMARK_DEFAULT) -> dict:
+    spec = BENCHMARK_BY_ID.get(benchmark_id) or BENCHMARK_BY_ID[BENCHMARK_DEFAULT]
+    bid = spec["id"]
+    key = f"benchmark:{bid}:v3"
+    cached = _cached_detail(key, TTL_BENCHMARK)
     if cached:
         return cached
-    with _lock_for("benchmark"):
-        cached = store.cache_get("benchmark:hs300:v2", TTL_BENCHMARK)
+    with _lock_for(key):
+        cached = _cached_detail(key, TTL_BENCHMARK)
         if cached:
             return cached
+        values: list[list] = []
+        source = ""
         try:
-            resp = _req(
-                "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-                {"param": "sh000300,day,,,1600,qfq"},
-                headers={"Referer": "https://gu.qq.com/"},
-            )
-            payload = resp.json()
+            values = _index_klines_akshare_em(spec["code"])
+            source = "akshare · 东方财富"
         except (DataError, ValueError):
-            return {"name": "沪深300", "values": []}
-        node = ((payload.get("data") or {}).get("sh000300") or {})
-        klines = node.get("day") or node.get("qfqday") or []
-        values = []
-        for line in klines:
-            if len(line) >= 3:
-                close = _num(line[2])
-                if close is not None:
-                    values.append([line[0], close])
-        result = {"name": "沪深300", "values": values}
+            values = []
+        if len(values) < 60:
+            try:
+                fallback = _index_klines_akshare_tx(spec["symbol"])
+                if len(fallback) > len(values):
+                    values = fallback
+                    source = "akshare · 腾讯证券"
+            except (DataError, ValueError):
+                pass
+        result = {"id": bid, "name": spec["name"], "values": values, "source": source}
         if values:
-            store.cache_set("benchmark:hs300:v2", result)
+            store.cache_set(key, result)
+            _mem_set(key, result)
         return result
 
 

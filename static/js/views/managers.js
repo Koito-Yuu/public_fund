@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { C, axisX, axisY, disposeCharts, donutChart, makeChart, palette, tooltipStyle } from "../charts.js";
-import { $, $$, debounce, escapeHtml, fmtPct, fmtYi, pageLoading, safeUrl, tone } from "../utils.js";
+import { $, $$, debounce, escapeHtml, fmtPct, fmtPctHtml, fmtYi, fmtYiHtml, pageLoading, safeUrl, tone } from "../utils.js";
 
 const shortName = (name) => (name || "").length > 9 ? `${name.slice(0, 8)}…` : name;
 const tenureSpan = (months) => {
@@ -53,7 +53,7 @@ function managerRow(manager, selected) {
       <div class="manager-row-meta">${escapeHtml(manager.company)} · ${manager.product_count || manager.fund_count} 只产品</div>
     </div>
     <div class="manager-row-nums" title="总管理规模 ${fmtYi(manager.aum)}">
-      <div class="manager-row-aum">${fmtYi(manager.equity_aum || manager.aum)}</div>
+      <div class="manager-row-aum">${fmtYiHtml(manager.equity_aum || manager.aum)}</div>
       <div class="manager-row-years">${manager.years ? `${Number(manager.years).toFixed(1)}年` : "—"}${manager.best_return !== null && manager.best_return !== undefined ? ` · ${fmtPct(manager.best_return)}` : ""}</div>
     </div>
   </div>`;
@@ -169,13 +169,13 @@ async function loadReport(code, container, reportType = "latest") {
     container.innerHTML = `
       <div class="report-layout">
         <div class="report-text">
-          ${blocks.map(([title, text]) => `<details class="report-block" open><summary>${escapeHtml(title)}</summary><div class="report-body">${paragraphs(text)}</div></details>`).join("")}
+          ${blocks.map(([title, text]) => `<div class="report-block"><div class="report-title">${escapeHtml(title)}</div><div class="report-body">${paragraphs(text)}</div></div>`).join("")}
           <div class="note mt-8">以上为基金定期报告原文摘录，来源：<a href="${safeUrl(report.source)}" target="_blank" rel="noreferrer">东方财富公告</a>。</div>
         </div>
         <div class="report-side">
           <div class="stat"><div class="stat-label">报告期</div><div class="stat-value">${escapeHtml(report.date || "—")}</div></div>
           <div class="stat"><div class="stat-label">报告类型</div><div class="stat-value">${escapeHtml(report.kind || "—")}</div></div>
-          <div class="stat"><div class="stat-label">原文长度</div><div class="stat-value">${Math.round((report.text_length || 0) / 1000)}k 字</div></div>
+          <div class="stat"><div class="stat-label">原文长度</div><div class="stat-value">${Math.round((report.text_length || 0) / 1000)}k<span class="unit">字</span></div></div>
           <div class="note">“投资策略与运作分析”是基金经理在定期报告中的原文表述，不构成投资建议。</div>
         </div>
       </div>`;
@@ -211,11 +211,11 @@ function renderDetail(root, manager) {
           <div class="head-actions"><span class="badge badge-gold">在管规模 ${fmtYi(manager.aum)}</span></div>
         </div>
         <div class="stats-strip mt-16">
-          <div class="stat"><div class="stat-label">在管规模</div><div class="stat-value">${fmtYi(manager.aum)}</div></div>
-          <div class="stat"><div class="stat-label">产品数量</div><div class="stat-value">${manager.product_count || manager.fund_count || 0}</div></div>
-          <div class="stat"><div class="stat-label">等权组合近3年</div><div class="stat-value ${tone(metrics.total_return)}">${fmtPct(metrics.total_return)}</div></div>
-          <div class="stat"><div class="stat-label">组合最大回撤</div><div class="stat-value down">${fmtPct(metrics.max_drawdown)}</div></div>
-          <div class="stat"><div class="stat-label">重仓集中度</div><div class="stat-value">${style.top10_weight ?? "—"}%</div></div>
+          <div class="stat"><div class="stat-label">在管规模</div><div class="stat-value">${fmtYiHtml(manager.aum)}</div></div>
+          <div class="stat"><div class="stat-label">产品数量</div><div class="stat-value">${manager.product_count || manager.fund_count || 0}<span class="unit">只</span></div></div>
+          <div class="stat"><div class="stat-label">等权组合近3年</div><div class="stat-value ${tone(metrics.total_return)}">${fmtPctHtml(metrics.total_return)}</div></div>
+          <div class="stat"><div class="stat-label">组合最大回撤</div><div class="stat-value down">${fmtPctHtml(metrics.max_drawdown)}</div></div>
+          <div class="stat"><div class="stat-label">重仓集中度</div><div class="stat-value">${style.top10_weight === null || style.top10_weight === undefined ? "—" : `${style.top10_weight}<span class="unit">%</span>`}</div></div>
           <div class="stat"><div class="stat-label">代表产品任期</div><div class="stat-value">${manager.report_fund?.tenure ? tenureSpan(manager.report_fund.tenure.months) : "—"}</div></div>
         </div>
       </div>
@@ -274,7 +274,6 @@ function renderDetail(root, manager) {
             <div class="synergy-col">
               <div class="related-title">前十大重仓交集</div>
               <div class="pair-list">${(manager.overlap?.pairs || []).slice(0, 4).map((pair) => `<div class="pair-row"><span class="grow">${escapeHtml(shortName(pair.a_name))} × ${escapeHtml(shortName(pair.b_name))}</span><span class="pair-track"><i style="width:${Math.min(100, Number(pair.score) || 0)}%"></i></span><span class="mono">${pair.score}%</span></div>`).join("") || '<div class="dim small">暂无重叠数据</div>'}</div>
-              <div class="insights mt-16">${(manager.insights || []).map((item) => `<div class="insight ${item.level}"><span class="insight-dot"></span><div><div class="insight-title">${escapeHtml(item.title)}</div><div class="insight-text">${escapeHtml(item.text)}</div></div></div>`).join("")}</div>
             </div>
           </div>
         </div>

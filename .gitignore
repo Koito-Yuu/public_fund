@@ -11,4 +11,6 @@ data/type-backup/
 data/market.json
 data/test_*.json
 dist/
+.trae-html-share-packages/
+.pytest_cache/
 .DS_Store

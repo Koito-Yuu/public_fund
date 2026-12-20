@@ -15,14 +15,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = ROOT / "data" / "fund.db"
+# 可用 FUND_DB_PATH 指定缓存库位置（便于隔离测试或自定义数据目录）
+DB_PATH = Path(os.environ.get("FUND_DB_PATH") or (ROOT / "data" / "fund.db"))
 
-# 云上只读缓存模式：忽略 TTL，始终使用已预热的 SQLite 快照，避免境外访问国内行情接口超时。
-# 配置了预热库下载地址（FUND_DB_URL）时自动启用。
-OFFLINE = (
-    os.environ.get("FUND_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
-    or bool(os.environ.get("FUND_DB_URL", "").strip())
-)
+# 只读缓存模式：设置 FUND_OFFLINE=1 后忽略 TTL 与网络请求，只读取本地 SQLite 快照。
+OFFLINE = os.environ.get("FUND_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
 
 _write_lock = threading.RLock()
 _initialized = False
@@ -80,6 +77,8 @@ def connect() -> Iterator[sqlite3.Connection]:
 
 def init() -> None:
     global _initialized
+    if _initialized:
+        return
     with _write_lock:
         if _initialized:
             return
@@ -487,7 +486,8 @@ def stocks_upsert(rows: list[dict]) -> None:
                 industry_l2=COALESCE(excluded.industry_l2, industry_l2),
                 price=COALESCE(excluded.price, price),
                 pct=COALESCE(excluded.pct, pct),
-                pe=excluded.pe, pb=excluded.pb,
+                pe=COALESCE(excluded.pe, pe),
+                pb=COALESCE(excluded.pb, pb),
                 mktcap=COALESCE(excluded.mktcap, mktcap),
                 float_cap=COALESCE(excluded.float_cap, float_cap),
                 updated_at=excluded.updated_at

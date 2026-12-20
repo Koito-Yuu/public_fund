@@ -36,6 +36,7 @@ export const api = {
   screener: (params) => request(`/api/screener${buildQuery(params)}`),
   fund: (code) => request(`/api/fund/${code}`),
   fundReport: (code, type = "latest") => request(`/api/fund/${code}/report${buildQuery({ type })}`),
+  benchmark: (id) => request(`/api/benchmark/${encodeURIComponent(id)}`),
   managers: (params) => request(`/api/managers${buildQuery(params)}`),
   manager: (name, company) => request(`/api/manager/${encodeURIComponent(name)}${buildQuery({ company })}`),
   portfolio: (items, span = "3y") =>
